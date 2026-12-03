@@ -1,7 +1,8 @@
 export const checkStates = new Set(['operational', 'degraded', 'outage', 'maintenance', 'unknown']);
+export const independentCheckMaxAgeMs = 5 * 60_000;
 const reasons = new Set([
   'reachable', 'slow_response', 'upstream_maintenance', 'access_blocked', 'network_error',
-  'timeout', 'http_error', 'unexpected_response', 'not_configured', 'not_checked',
+  'timeout', 'http_error', 'unexpected_response', 'cors_error', 'not_configured', 'not_checked',
 ]);
 
 export function validReopenAt(value) {
@@ -33,13 +34,24 @@ export function filterDetails(checks, descriptors = []) {
   });
 }
 
-export function expandDetails(descriptors = [], samples = []) {
+export function hasConfirmedOutage(checks) {
+  const attempted = checks.filter((check) => check?.reason !== 'not_configured');
+  return attempted.every((check) => check?.status === 'outage') &&
+    attempted.some(({ reason, httpStatus }) => reason === 'unexpected_response' || reason === 'cors_error' ||
+      (reason === 'http_error' && httpStatus >= 400 && httpStatus !== 408 && httpStatus !== 429));
+}
+
+export function expandDetails(descriptors = [], samples = [], now = Date.now()) {
   const readings = samples.flatMap(({ checks, checkedAt }) =>
     filterDetails(checks, descriptors).map((check) => ({ ...check, checkedAt }))
   ).sort((a, b) => Date.parse(b.checkedAt) - Date.parse(a.checkedAt));
   return descriptors.map(({ id, label, labelEn }) => {
     const matches = readings.filter((entry) => entry.id === id);
-    const result = matches.find(({ status }) => status !== 'unknown') || matches[0];
+    const latest = matches[0];
+    const independent = latest?.status === 'unknown' && latest.reason === 'access_blocked' && matches.find(({ status, checkedAt }) =>
+      status !== 'unknown' && now - Date.parse(checkedAt) <= independentCheckMaxAgeMs
+    );
+    const result = independent || latest;
     return { id, label, labelEn, ...(result ?? { status: 'unknown', reason: 'not_checked', checkedAt: null }) };
   });
 }

@@ -5,6 +5,7 @@ const groupIcons = new Map([["Websites", "web"], ["Platform", "platform"], ["Inf
 const incidentTones = { investigating: "degraded", identified: "degraded", monitoring: "maintenance", resolved: "operational" };
 const defaultStaleMinutes = 15;
 const timeZone = "Asia/Bangkok";
+const workerStatusEndpoint = "https://koomean-status.meanchannel52.workers.dev/api/status";
 const presenceEndpoint = "https://koomean-status.meanchannel52.workers.dev/api/presence";
 const presencePollMs = 15_000;
 const get = (id) => document.getElementById(id);
@@ -12,9 +13,11 @@ const i18n = globalThis.statusI18n;
 const preferences = globalThis.statusPreferences;
 const refresh = get("refresh");
 const backupLink = get("backup-link");
+const mirrorPage = backupLink.origin === window.location.origin;
+const mirrorStatusEndpoint = new URL("status-data.json", backupLink.href).href;
 const liveVisitors = get("live-visitors");
 const liveSites = [...liveVisitors.querySelectorAll("[data-live-site]")];
-if (backupLink.origin === window.location.origin) {
+if (mirrorPage) {
   backupLink.href = "https://status.koomean.com/";
   backupLink.dataset.i18n = "primaryPage";
 }
@@ -25,6 +28,7 @@ let dayFormat;
 let percentFormat;
 let lastRender;
 let lastSnapshot;
+let nextStatusExpiry = Infinity;
 let loading = false;
 let lastAnnouncement = "";
 let presence;
@@ -220,7 +224,8 @@ function diagnosticList(checks) {
     row.append(element("strong", "diagnostic-name", label), pill(rowStatus(check.status)));
     const key = `reason.${check.reason}`;
     const copy = t(key) === key ? t("reason.not_checked") : t(key);
-    const code = Number.isInteger(check.httpStatus) && check.httpStatus >= 400
+    const code = ["outage", "maintenance", "unknown"].includes(check.status) &&
+      Number.isInteger(check.httpStatus) && check.httpStatus >= 400
       ? t("statusHttpCode", { code: check.httpStatus }) : "";
     row.append(element("span", "diagnostic-reason", [copy, code].filter(Boolean).join(" · ")));
     list.append(row);
@@ -504,10 +509,11 @@ function renderOverview(services, state, previous, fromMirror, now) {
 }
 
 function render(snapshot, previous = "") {
-  lastRender = [snapshot, previous];
   const data = snapshot?.data;
-  const current = Boolean(data && !previous);
   const now = Date.now();
+  if (data && !previous && !currentSnapshot(snapshot, now)) previous = "stale";
+  lastRender = [snapshot, previous];
+  const current = Boolean(data && !previous);
   const maxAge = maxAgeOf(data);
   const incidents = listed(data?.incidents);
   const maintenance = plannedMaintenance(listed(data?.maintenance), now);
@@ -531,6 +537,11 @@ function render(snapshot, previous = "") {
         : active.length ? Math.max(...active.map((window) => dateMs(window.endsAt))) : null;
       return { ...item, status, checks, reopenAt };
     });
+  const timestamps = current
+    ? [data.generatedAt, ...services.flatMap((service) => [service.checkedAt, ...service.checks.map((check) => check.checkedAt)])]
+    : [];
+  nextStatusExpiry = timestamps.reduce((earliest, value) => fresh(value, maxAge, now)
+    ? Math.min(earliest, dateMs(value) + maxAge + 1) : earliest, Infinity);
   const states = new Set(services.map(({ status }) => status));
   const overall = ["outage", "degraded", "maintenance", "unknown", "operational"]
     .find((state) => states.has(state)) || "unknown";
@@ -544,7 +555,7 @@ function render(snapshot, previous = "") {
 async function fetchSnapshot(path, source) {
   try {
     const response = await fetch(path, {
-      cache: "no-store", headers: { Accept: "application/json" }, signal: AbortSignal.timeout(7000),
+      cache: "no-store", credentials: "omit", headers: { Accept: "application/json" }, signal: AbortSignal.timeout(7000),
     });
     if (!response.ok || !response.headers.get("Content-Type")?.includes("application/json")) return;
     const data = await response.json();
@@ -557,8 +568,19 @@ async function fetchSnapshot(path, source) {
   }
 }
 
-function currentSnapshot(snapshot) {
-  return snapshot && fresh(snapshot.data.generatedAt, maxAgeOf(snapshot.data), Date.now());
+function currentSnapshot(snapshot, now = Date.now()) {
+  return Boolean(snapshot && fresh(snapshot.data.generatedAt, maxAgeOf(snapshot.data), now));
+}
+
+function recentObservations(snapshot) {
+  const now = Date.now();
+  if (!currentSnapshot(snapshot, now)) return false;
+  const maxAge = maxAgeOf(snapshot.data);
+  return listed(snapshot.data.components).some(({ checkedAt }) => fresh(checkedAt, maxAge, now));
+}
+
+function updateExpiredStatus(now = Date.now()) {
+  if (now >= nextStatusExpiry) render(...lastRender);
 }
 
 async function refreshStatus() {
@@ -567,24 +589,27 @@ async function refreshStatus() {
   refresh.setAttribute("aria-busy", "true");
   refresh.setAttribute("aria-disabled", "true");
   try {
-    const live = await fetchSnapshot("./api/status", "live");
-    if (currentSnapshot(live)) {
-      lastSnapshot = live;
-      render(live);
+    const primary = await fetchSnapshot(mirrorPage ? workerStatusEndpoint : "./api/status", "live");
+    if (recentObservations(primary)) {
+      lastSnapshot = primary;
+      render(primary);
       return;
     }
 
-    const mirror = await fetchSnapshot("./status-data.json", "mirror");
-    if (currentSnapshot(mirror)) {
-      lastSnapshot = mirror;
-      render(mirror);
+    const fallback = await fetchSnapshot(mirrorPage ? "./status-data.json" : mirrorStatusEndpoint, "mirror");
+    const current = recentObservations(fallback) ? fallback : [primary, fallback].find((snapshot) => currentSnapshot(snapshot));
+    if (current) {
+      lastSnapshot = current;
+      render(current);
       return;
     }
 
-    const old = [live, mirror, lastSnapshot].filter(Boolean)
+    const previous = [primary, fallback, lastSnapshot].filter(Boolean)
       .sort((first, second) => (dateMs(second.data.generatedAt) || 0) - (dateMs(first.data.generatedAt) || 0))[0];
-    lastSnapshot = old;
-    render(old, live || mirror?.source === "mirror" ? "stale" : "offline");
+    const snapshot = previous ?? (mirrorPage ? undefined : await fetchSnapshot("./status-data.json", "mirror"));
+    lastSnapshot = snapshot;
+    const stale = snapshot && snapshot.source !== "catalog" && !currentSnapshot(snapshot);
+    render(snapshot, stale ? "stale" : "offline");
   } finally {
     loading = false;
     refresh.removeAttribute("aria-busy");
@@ -599,6 +624,7 @@ refresh.addEventListener("click", refreshStatus);
 refresh.addEventListener("click", refreshPresence);
 document.addEventListener("visibilitychange", () => {
   if (!document.hidden) {
+    updateExpiredStatus();
     refreshStatus();
     refreshPresence();
   }
@@ -610,6 +636,7 @@ window.setInterval(() => {
 window.setInterval(() => {
   if (document.hidden) return;
   const now = Date.now();
+  updateExpiredStatus(now);
   for (const countdown of document.querySelectorAll("[data-reopen-at]")) updateCountdown(countdown, now);
 }, 1000);
 refreshStatus();

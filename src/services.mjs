@@ -5,6 +5,7 @@ const serviceUrls = {
   portal: 'https://koomean.com/',
   blog: 'https://blog.koomean.com/',
   link: 'https://link.koomean.com/',
+  watch: 'https://watch.koomean.com/',
   lunav: 'https://lunavision.koomean.com/',
   terms: 'https://termsofservice.koomean.com/',
   privacy: 'https://privacypolicy.koomean.com/',
@@ -14,47 +15,75 @@ const serviceUrls = {
   synology: `${drive}/`,
 };
 
-function website(url, title) {
-  return { id: 'website', label: 'หน้าเว็บไซต์', labelEn: 'Website', url, title };
+function website(url, title, contentId) {
+  return { id: 'website', label: 'หน้าเว็บไซต์', labelEn: 'Website', url, title, contentId, fresh: true };
 }
 
-function sharedApi(id, label, labelEn, query, json) {
-  return { id, label, labelEn, url: `${api}?${query}`, json, fresh: true, sharedMaintenance: true };
+function sharedApi(id, label, labelEn, query, json, client) {
+  return { id, label, labelEn, url: `${api}?${query}`, json, fresh: true, sharedMaintenance: true,
+    corsOrigin: new URL(serviceUrls[client]).origin };
 }
 
 const applications = sharedApi('applications', 'ข้อมูลแอปในฐานข้อมูล', 'App catalogue database reads',
-  'client=portal&action=bootstrap', (payload) => Array.isArray(payload?.applications));
+  'client=portal&action=bootstrap', (payload) => Array.isArray(payload?.applications), 'portal');
 const posts = sharedApi('posts', 'ข้อมูลโพสต์ในฐานข้อมูล', 'Blog post database reads',
-  'client=blog&action=postsOnly&limit=1', (payload) => payload?.success === true && Array.isArray(payload.posts));
+  'client=blog&action=postsOnly&limit=1', (payload) => payload?.success === true && Array.isArray(payload.posts), 'blog');
+const articles = sharedApi('articles', 'ข้อมูลบทความในฐานข้อมูล', 'Blog article database reads',
+  'client=blog&action=listArticles&limit=1', (payload) => payload?.success === true && Array.isArray(payload.articles), 'blog');
 const links = sharedApi('links', 'ข้อมูลลิงก์ในฐานข้อมูล', 'Link directory database reads',
-  'client=site&action=bootstrap', (payload) => Array.isArray(payload?.links));
-const sharedDatabase = {
-  id: 'database', label: 'การเชื่อมต่อฐานข้อมูล D1', labelEn: 'D1 database connectivity',
-  url: `${api}?action=maintenanceStatus`,
-  json: (payload) => payload?.success === true && typeof payload.maintenance?.active === 'boolean',
+  'client=site&action=bootstrap', (payload) => Array.isArray(payload?.links), 'link');
+const sharedDatabase = sharedApi('database', 'การเชื่อมต่อฐานข้อมูล D1', 'D1 database connectivity',
+  'action=maintenanceStatus', (payload) => payload?.success === true && typeof payload.maintenance?.active === 'boolean', 'dashboard');
+const dashboardAuth = {
+  ...sharedApi('auth', 'การตอบกลับของ API เข้าสู่ระบบ', 'Dashboard authentication API response',
+    'client=dashboard&action=adminDashboard', (payload) => payload?.success === false && payload.code === 401, 'dashboard'),
+  expectedHttpStatus: 401,
 };
 
+function driveApiAvailable(payload) {
+  return payload?.success === true && ['SYNO.API.Auth', 'SYNO.SynologyDrive.Index'].every((key) => {
+    const apiInfo = payload.data?.[key];
+    return typeof apiInfo?.path === 'string' && apiInfo.path.length > 0 && Number.isInteger(apiInfo.maxVersion);
+  });
+}
+
 const checks = {
-  portal: [website(serviceUrls.portal, /^Koo Mean Portal$/i), applications],
-  blog: [website(serviceUrls.blog, /^Koo Mean Blog$/i), posts],
-  link: [website(serviceUrls.link, /^Koo Mean SITE(?: V[.\s]*\d+(?:\.\d+)*)?$/i), links],
-  dashboard: [website(serviceUrls.dashboard, /Koo Mean.*Admin Dashboard/i), sharedDatabase],
-  terms: [website(serviceUrls.terms, /ข้อกำหนดการใช้บริการ|terms of service/i)],
-  privacy: [website(serviceUrls.privacy, /นโยบายความเป็นส่วนตัว|privacy policy/i)],
-  lunav: [website(serviceUrls.lunav, /^LunaV(?:\s|$)/i)],
+  portal: [website(serviceUrls.portal, /^Koo Mean Portal$/i, 'main-content'), applications],
+  blog: [website(serviceUrls.blog, /^Koo Mean Blog$/i, 'feed-main'), posts, articles],
+  link: [website(serviceUrls.link, /^Koo Mean SITE(?: V[.\s]*\d+(?:\.\d+)*)?$/i, 'links-container'), links],
+  watch: [
+    website(serviceUrls.watch, /^Koo Mean Watch\s*(?:\||$)/i, 'home-title'),
+    { ...website(`${serviceUrls.watch}admin/login`, /· Koo Mean Watch$/i, 'login-heading'),
+      id: 'login', label: 'หน้าเข้าสู่ระบบ Watch', labelEn: 'Watch owner sign-in page' },
+    { id: 'playback', label: 'ฐานข้อมูลและการเล่นคลิปส่วนตัว', labelEn: 'Database and private playback', url: null, required: true },
+  ],
+  dashboard: [
+    website(serviceUrls.dashboard, /Koo Mean.*Admin Dashboard/i, 'google-button'), sharedDatabase, dashboardAuth,
+    { id: 'admin_data', label: 'ข้อมูลหลังเข้าสู่ระบบ', labelEn: 'Authenticated dashboard data', url: null, required: true },
+  ],
+  terms: [website(serviceUrls.terms, /ข้อกำหนดการใช้บริการ|terms of service/i, 'agreement')],
+  privacy: [website(serviceUrls.privacy, /นโยบายความเป็นส่วนตัว|privacy policy/i, 'scope')],
+  lunav: [
+    website(serviceUrls.lunav, /^LunaV(?:\s|$)/i, 'hero-title'),
+    { ...website(`${serviceUrls.lunav}demo.html`, /^(?:ทดลองแอป|Web Demo)\s*—\s*LunaV$/i, 'main'),
+      id: 'demo', label: 'หน้าเดโม LunaV', labelEn: 'LunaV web demo' },
+  ],
   shorturl: [
     { id: 'database', label: 'การเชื่อมต่อฐานข้อมูลลิงก์', labelEn: 'Short link database connectivity',
-      url: `${serviceUrls.shorturl}health`, json: (payload) => payload?.ok === true && typeof payload.version === 'string' },
-    { id: 'login', label: 'หน้าเข้าสู่ระบบ Short URL', labelEn: 'Short URL sign-in page',
-      url: `${serviceUrls.shorturl}login`, title: /^เข้าสู่ระบบ · Koo Mean$/i,
+      url: `${serviceUrls.shorturl}health`, fresh: true, json: (payload) => payload?.ok === true && typeof payload.version === 'string' },
+    { ...website(`${serviceUrls.shorturl}login`, /^เข้าสู่ระบบ · Koo Mean$/i, 'username'),
+      id: 'login', label: 'หน้าเข้าสู่ระบบ Short URL', labelEn: 'Short URL sign-in page',
       maintenanceTitle: /^กำลังปรับปรุงระบบ · Koo Mean$/i },
     { id: 'redirect', label: 'การทำงานของลิงก์สั้น', labelEn: 'Short link redirect',
       url: `${serviceUrls.shorturl}statuscheck`, redirectTo: 'https://status.koomean.com/', method: 'HEAD' },
   ],
-  api: [sharedDatabase, applications, posts],
+  api: [sharedDatabase, applications, posts, articles, links],
   synology: [
-    website(`${serviceUrls.synology}?launchApp=SYNO.SDS.Drive.Application`, /^Koo(?:\s|&nbsp;)+Mean(?:\s|&nbsp;)+NAS$/i),
-    { id: 'database', label: 'ระบบข้อมูลภายใน Drive', labelEn: 'Internal Drive data services', url: null },
+    website(`${serviceUrls.synology}?launchApp=SYNO.SDS.Drive.Application`, /^Koo(?:\s|&nbsp;)+Mean(?:\s|&nbsp;)+NAS$/i, 'sds-login-vue'),
+    { id: 'drive_api', label: 'API สาธารณะของ Synology Drive', labelEn: 'Public Synology Drive API', fresh: true,
+      url: `${drive}/webapi/entry.cgi?api=SYNO.API.Info&version=1&method=query&query=SYNO.API.Auth,SYNO.SynologyDrive.Index`,
+      json: driveApiAvailable },
+    { id: 'database', label: 'ระบบข้อมูลภายใน Drive', labelEn: 'Internal Drive data services', url: null, required: true },
   ],
 };
 
@@ -62,12 +91,13 @@ const components = [
   { id: 'portal', name: 'Koo Mean Portal', group: 'Websites', description: 'หน้าเว็บรวมแอปและบริการ', descriptionEn: 'Directory of apps and services', critical: true },
   { id: 'blog', name: 'Koo Mean Blog', group: 'Websites', description: 'หน้าโพสต์และบทความ', descriptionEn: 'Blog posts and articles' },
   { id: 'link', name: 'Koo Mean Site', group: 'Websites', description: 'หน้าโปรไฟล์และลิงก์', descriptionEn: 'Profile and links' },
+  { id: 'watch', name: 'Koo Mean Watch', group: 'Websites', description: 'รับชมวิดีโอผ่านลิงก์เชิญ', descriptionEn: 'Private video screenings by invitation', critical: true },
   { id: 'lunav', name: 'LunaV', group: 'Websites', description: 'เว็บไซต์โครงการ LunaV', descriptionEn: 'LunaV project website' },
   { id: 'terms', name: 'Terms of Service', group: 'Websites', description: 'หน้าข้อกำหนดการใช้บริการ', descriptionEn: 'Terms of service' },
   { id: 'privacy', name: 'Privacy Policy', group: 'Websites', description: 'หน้านโยบายความเป็นส่วนตัว', descriptionEn: 'Privacy policy' },
   { id: 'shorturl', name: 'Short URL', group: 'Platform', description: 'ระบบบริการลิงก์สั้น', descriptionEn: 'Link shortening service', critical: true },
   { id: 'dashboard', name: 'Admin Dashboard', group: 'Platform', description: 'หน้าเข้าสู่ระบบของผู้ดูแล', descriptionEn: 'Administrator sign-in page' },
-  { id: 'api', name: 'Shared API', group: 'Platform', description: 'ข้อมูลแอปใน Portal และโพสต์ใน Blog', descriptionEn: 'Public data for Portal apps and Blog posts', critical: true },
+  { id: 'api', name: 'Shared API', group: 'Platform', description: 'ข้อมูลแอปใน Portal โพสต์และบทความใน Blog และรายการลิงก์', descriptionEn: 'Public app catalogue, blog content, and link directory data', critical: true },
   { id: 'synology', name: 'Koo Mean Drive', group: 'Infrastructure', description: 'หน้าเข้าสู่ระบบ Koo Mean Drive', descriptionEn: 'Koo Mean Drive sign-in page' },
 ];
 
@@ -103,7 +133,7 @@ export function checksFor(service, env) {
     const path = env.STATUS_SYNOLOGY_HEALTH_PATH;
     if (typeof path === 'string' && /^(?:\/[a-z0-9_-]+(?:\.[a-z0-9_-]+)*)+\/?$/i.test(path)) {
       return service.checks.map((check) => check.id === 'database' ? {
-        ...check, url: `${drive}${path}`, json: (payload) => payload?.ok === true,
+        ...check, url: `${drive}${path}`, fresh: true, json: (payload) => payload?.ok === true,
       } : check);
     }
   }

@@ -3,7 +3,7 @@ import { join } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { runChecks } from '../src/monitor.mjs';
 import { services } from '../src/services.mjs';
-import { activeMaintenance, expandDetails, reopeningDeadline } from '../src/check-details.mjs';
+import { activeMaintenance, expandDetails, hasConfirmedOutage, independentCheckMaxAgeMs, reopeningDeadline } from '../src/check-details.mjs';
 
 const minute = 60_000;
 const day = 1_440 * minute;
@@ -101,8 +101,9 @@ export function createSnapshot({ observations, primary, previous, now = Date.now
     const prior = previous?.mirrorHistory?.[id];
     const primaryComponent = primary?.components.find((item) => item?.id === id);
     const primaryAge = now - timestamp(primaryComponent?.checkedAt);
-    const primaryFresh = primaryAge >= -minute && primaryAge < 16 * minute;
-    const inheritCurrent = check?.detail === 'access_blocked' && primaryFresh && checkStates.includes(primaryComponent.status);
+    const primaryFresh = primaryAge >= -minute && primaryAge <= independentCheckMaxAgeMs;
+    const inheritCurrent = check?.status === 'unknown' && check.detail === 'access_blocked' && primaryFresh &&
+      checkStates.includes(primaryComponent.status);
     const checkedAt = inheritCurrent ? primaryComponent.checkedAt : check?.checkedAt ?? null;
     const { days, counts, uptime } = historyFor({
       prior, check, now,
@@ -112,7 +113,7 @@ export function createSnapshot({ observations, primary, previous, now = Date.now
     const last = prior?.latest;
     const checkTime = timestamp(checkedAt);
     let status = inheritCurrent ? primaryComponent.status : check?.status ?? 'unknown';
-    if (!inheritCurrent && status === 'outage') {
+    if (status === 'outage' && !inheritCurrent && !hasConfirmedOutage(check.checks ?? [])) {
       const previousTime = timestamp(last?.checkedAt);
       const freshFailure = last?.status === 'outage' && checkTime - previousTime <= staleAfterMinutes * minute &&
         Math.floor(previousTime / sampleSlot) < Math.floor(checkTime / sampleSlot);
@@ -127,7 +128,7 @@ export function createSnapshot({ observations, primary, previous, now = Date.now
       return age >= -minute && age < 16 * minute ? [{ checks: [detail], checkedAt: detail.checkedAt }] : [];
     }) : [];
     const externalChecks = check ? [{ checks: check.checks, checkedAt: check.checkedAt }] : [];
-    const details = expandDetails(descriptors, [...primaryChecks, ...externalChecks]);
+    const details = expandDetails(descriptors, [...externalChecks, ...primaryChecks], now);
     return { id, name, group, description, descriptionEn, ...(url && { url }), status, checkedAt, days,
       uptime: inheritCurrent ? primaryComponent.uptime : uptime, checks: details,
       reopenAt: reopeningDeadline(status, details, windows) };

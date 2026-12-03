@@ -5,7 +5,7 @@ const timeoutMs = 7_000;
 const slowAfterMs = 2_500;
 const redirectStatuses = [301, 302, 303, 307, 308];
 
-async function readBody(response, { limit, stopAtTitle = false }) {
+async function readBody(response, { limit, stopWhen }) {
   if (!response.body) return '';
   const reader = response.body.getReader();
   const decoder = new TextDecoder();
@@ -19,7 +19,7 @@ async function readBody(response, { limit, stopAtTitle = false }) {
       const chunk = value.subarray(0, remaining);
       text += decoder.decode(chunk, { stream: true });
       remaining -= chunk.length;
-      if (stopAtTitle && /<\/title\s*>/i.test(text)) break;
+      if (stopWhen?.(text)) break;
     }
     return text + decoder.decode();
   } finally {
@@ -55,17 +55,25 @@ async function inspectResponse(response, check) {
   }
   if ((check.title || check.maintenanceTitle) && /^text\/html\b/i.test(contentType)) {
     const isMaintenanceResponse = response.status === 503 && Boolean(check.maintenanceTitle);
-    const body = await readBody(response, { limit: isMaintenanceResponse ? 16_384 : 65_536, stopAtTitle: !isMaintenanceResponse });
+    const hasContent = (html) => !check.contentId || html.includes(`id="${check.contentId}"`);
+    const body = await readBody(response, {
+      limit: isMaintenanceResponse ? 16_384 : 131_072,
+      stopWhen: isMaintenanceResponse ? undefined : (html) => /<\/title\s*>/i.test(html) && hasContent(html),
+    });
     const title = body.match(/<title(?:\s[^>]*)?>([^<]*)<\/title\s*>/i)?.[1]?.trim();
     if (title && isMaintenanceResponse && check.maintenanceTitle.test(title)) {
       const until = body.match(/<body\b[^>]*\bdata-until=["'](\d{10,16})["']/i)?.[1];
       return { status: 'maintenance', detail: 'upstream_maintenance', reopenAt: validReopenAt(Number(until)) };
     }
-    if (title && response.ok && check.title?.test(title)) return null;
+    if (title && response.ok && check.title?.test(title) && hasContent(body)) return null;
   }
   if (check.redirectTo && matchesRedirect(response, check)) return null;
-  if (!response.ok && !redirectStatuses.includes(response.status)) return { status: 'outage', detail: 'http_error' };
-  if (response.ok && check.json && /^application\/json\b/i.test(contentType)) {
+  const expected = check.expectedHttpStatus === undefined ? response.ok : response.status === check.expectedHttpStatus;
+  if (!expected && !response.ok && !redirectStatuses.includes(response.status)) return { status: 'outage', detail: 'http_error' };
+  if (expected && check.json && /^application\/json\b/i.test(contentType)) {
+    if (check.corsOrigin && response.headers.get('access-control-allow-origin') !== check.corsOrigin) {
+      return { status: 'outage', detail: 'cors_error' };
+    }
     const body = await readBody(response, { limit: 524_288 });
     try {
       if (check.json(JSON.parse(body))) return null;
@@ -99,7 +107,8 @@ async function probe(check, fetcher, external) {
         method: check.method ?? 'GET',
         redirect: 'manual',
         credentials: 'omit',
-        headers: { 'User-Agent': `KooMean-Status/1.0 (${external ? 'external' : 'worker'})` },
+        headers: { 'User-Agent': `KooMean-Status/1.0 (${external ? 'external' : 'worker'})`,
+          ...(check.corsOrigin && { Origin: check.corsOrigin }) },
         signal: controller.signal,
       });
       httpStatus = response.status;
@@ -120,7 +129,7 @@ async function probe(check, fetcher, external) {
   return { ...observation, status: 'operational', detail: 'reachable' };
 }
 
-function summarize(results) {
+function summarize(results, checks) {
   const configured = results.filter((result) => result.detail !== 'not_configured');
   const maintenance = configured.find((result) => result.status === 'maintenance');
   if (maintenance && configured.some((result) => ['operational', 'degraded'].includes(result.status))) return maintenance;
@@ -132,6 +141,7 @@ function summarize(results) {
   return maintenance
     ?? configured.find((result) => result.status === 'unknown')
     ?? configured.find((result) => result.status === 'degraded')
+    ?? results.find((result, index) => checks[index].required && result.detail === 'not_configured')
     ?? configured[0]
     ?? { status: 'unknown', detail: 'not_configured' };
 }
@@ -159,7 +169,7 @@ export async function runChecks({ fetcher = fetch, env = {}, external = false } 
       }
       return result;
     });
-    const { status, detail } = summarize(results);
+    const { status, detail } = summarize(results, checks);
     const latencies = results.map((result) => result.latencyMs).filter(Number.isFinite);
     return {
       id,
