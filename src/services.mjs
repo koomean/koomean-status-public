@@ -55,7 +55,8 @@ const checks = {
     website(serviceUrls.watch, /^Koo Mean Watch\s*(?:\||$)/i, 'home-title'),
     { ...website(`${serviceUrls.watch}admin/login`, /· Koo Mean Watch$/i, 'login-heading'),
       id: 'login', label: 'หน้าเข้าสู่ระบบ Watch', labelEn: 'Watch owner sign-in page' },
-    { id: 'playback', label: 'ฐานข้อมูลและการเล่นคลิปส่วนตัว', labelEn: 'Database and private playback', url: null, required: true },
+    { id: 'readiness', label: 'ฐานข้อมูลและตัวประมวลผล Watch', labelEn: 'Watch database and processor', url: null, required: true },
+    { id: 'playback', label: 'การเล่นคลิปส่วนตัว', labelEn: 'Private playback', url: null, required: true },
   ],
   dashboard: [
     website(serviceUrls.dashboard, /Koo Mean.*Admin Dashboard/i, 'google-button'), sharedDatabase, dashboardAuth,
@@ -136,6 +137,22 @@ export function checksFor(service, env) {
         ...check, url: `${drive}${path}`, fresh: true, json: (payload) => payload?.ok === true,
       } : check);
     }
+  }
+  if (service.id === 'dashboard' && /^[a-f0-9]{64}$/.test(env.DASHBOARD_STATUS_TOKEN ?? '')) {
+    return service.checks.map((check) => check.id === 'admin_data' ? {
+      ...check,
+      url: `${api}internal/status/dashboard`,
+      bearerToken: env.DASHBOARD_STATUS_TOKEN,
+      json: (payload) => payload?.ok === true,
+    } : check);
+  }
+  if (service.id === 'watch' && env.STATUS_WATCH_HEALTH_ENABLED === 'true') {
+    return service.checks.map((check) => check.id === 'readiness' ? {
+      ...check,
+      url: `${serviceUrls.watch}health`,
+      fresh: true,
+      json: (payload) => payload?.ok === true && payload.checks?.database === true && payload.checks?.processor === true,
+    } : check);
   }
   return service.checks;
 }

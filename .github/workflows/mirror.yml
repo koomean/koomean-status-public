@@ -38,6 +38,8 @@ jobs:
           STATUS_SHORTURL_CANARY_SLUG: ${{ vars.STATUS_SHORTURL_CANARY_SLUG }}
           STATUS_SHORTURL_CANARY_TARGET: ${{ vars.STATUS_SHORTURL_CANARY_TARGET }}
           STATUS_SYNOLOGY_HEALTH_PATH: ${{ vars.STATUS_SYNOLOGY_HEALTH_PATH }}
+          DASHBOARD_STATUS_TOKEN: ${{ secrets.DASHBOARD_STATUS_TOKEN }}
+          STATUS_WATCH_HEALTH_ENABLED: ${{ vars.STATUS_WATCH_HEALTH_ENABLED }}
       - uses: actions/upload-pages-artifact@7b1f4a764d45c48632c6b24a0339c27f5614fb0b # v4
         with:
           path: dist

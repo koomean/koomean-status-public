@@ -218,16 +218,19 @@ function diagnosticList(checks) {
     return section;
   }
   const list = element("ul", "diagnostics-list");
+  const milliseconds = new Intl.NumberFormat(i18n.locale(language));
   for (const check of checks) {
     const row = element("li", "diagnostic");
     const label = language === "en" ? (check.labelEn || check.label) : check.label;
     row.append(element("strong", "diagnostic-name", label), pill(rowStatus(check.status)));
     const key = `reason.${check.reason}`;
     const copy = t(key) === key ? t("reason.not_checked") : t(key);
-    const code = ["outage", "maintenance", "unknown"].includes(check.status) &&
-      Number.isInteger(check.httpStatus) && check.httpStatus >= 400
+    const code = Number.isInteger(check.httpStatus) &&
+      (check.reason === "slow_response" || (check.status !== "operational" && check.httpStatus >= 400))
       ? t("statusHttpCode", { code: check.httpStatus }) : "";
-    row.append(element("span", "diagnostic-reason", [copy, code].filter(Boolean).join(" · ")));
+    const duration = Number.isInteger(check.latencyMs) && check.latencyMs >= 0
+      ? t("statusResponseTime", { duration: milliseconds.format(check.latencyMs) }) : "";
+    row.append(element("span", "diagnostic-reason", [copy, code, duration].filter(Boolean).join(" · ")));
     list.append(row);
   }
   section.append(list);
@@ -531,7 +534,7 @@ function render(snapshot, previous = "") {
       if (current && currentlyAffected.has(item.id) && (status === "operational" || status === "unknown")) status = "degraded";
       const checks = listed(item.checks).map((check) => {
         if (current && fresh(check.checkedAt, maxAge, now)) return check;
-        return { ...check, status: "unknown", reason: check.reason === "not_configured" ? check.reason : "not_checked", httpStatus: undefined };
+        return { ...check, status: "unknown", reason: check.reason === "not_configured" ? check.reason : "not_checked", httpStatus: undefined, latencyMs: undefined };
       });
       const reopenAt = item.status === "maintenance" ? item.reopenAt
         : active.length ? Math.max(...active.map((window) => dateMs(window.endsAt))) : null;

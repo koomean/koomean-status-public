@@ -38,7 +38,8 @@ function matchesRedirect(response, check) {
 }
 
 async function inspectResponse(response, check) {
-  if (response.headers.get('cf-mitigated') === 'challenge') {
+  if (response.headers.get('cf-mitigated') === 'challenge' ||
+      (check.bearerToken && [401, 403, 429].includes(response.status))) {
     return { status: 'unknown', detail: 'access_blocked' };
   }
   const contentType = response.headers.get('content-type') ?? '';
@@ -108,7 +109,8 @@ async function probe(check, fetcher, external) {
         redirect: 'manual',
         credentials: 'omit',
         headers: { 'User-Agent': `KooMean-Status/1.0 (${external ? 'external' : 'worker'})`,
-          ...(check.corsOrigin && { Origin: check.corsOrigin }) },
+          ...(check.corsOrigin && { Origin: check.corsOrigin }),
+          ...(check.bearerToken && { Authorization: `Bearer ${check.bearerToken}` }) },
         signal: controller.signal,
       });
       httpStatus = response.status;
@@ -177,8 +179,9 @@ export async function runChecks({ fetcher = fetch, env = {}, external = false } 
       checkedAt,
       latencyMs: latencies.length ? Math.max(...latencies) : null,
       detail,
-      checks: results.map(({ status, detail, httpStatus, reopenAt }, index) => {
-        return { id: checks[index].id, status, reason: detail, ...(httpStatus && { httpStatus }), ...(reopenAt && { reopenAt }) };
+      checks: results.map(({ status, detail, httpStatus, reopenAt, latencyMs }, index) => {
+        return { id: checks[index].id, status, reason: detail, ...(httpStatus && { httpStatus }),
+          ...(Number.isInteger(latencyMs) && { latencyMs }), ...(reopenAt && { reopenAt }) };
       }),
     };
   });
