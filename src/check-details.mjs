@@ -2,7 +2,7 @@ export const checkStates = new Set(['operational', 'degraded', 'outage', 'mainte
 export const independentCheckMaxAgeMs = 5 * 60_000;
 const reasons = new Set([
   'reachable', 'slow_response', 'upstream_maintenance', 'access_blocked', 'network_error',
-  'timeout', 'http_error', 'unexpected_response', 'cors_error', 'not_configured', 'not_checked',
+  'timeout', 'http_error', 'tunnel_unavailable', 'dependency_unavailable', 'unexpected_response', 'cors_error', 'not_configured', 'not_checked',
 ]);
 
 export function validReopenAt(value) {
@@ -36,9 +36,11 @@ export function filterDetails(checks, descriptors = []) {
 }
 
 export function hasConfirmedOutage(checks) {
-  const attempted = checks.filter((check) => check?.reason !== 'not_configured');
+  const attempted = checks.filter((check) => check?.reason !== 'not_configured' &&
+    !(check?.status === 'unknown' && check?.reason === 'tunnel_unavailable'));
   return attempted.every((check) => check?.status === 'outage') &&
-    attempted.some(({ reason, httpStatus }) => reason === 'unexpected_response' || reason === 'cors_error' ||
+    attempted.some(({ reason, httpStatus }) => reason === 'unexpected_response' || reason === 'cors_error' || reason === 'dependency_unavailable' ||
+      (reason === 'tunnel_unavailable' && httpStatus === 530) ||
       (reason === 'http_error' && httpStatus >= 400 && httpStatus !== 408 && httpStatus !== 429));
 }
 

@@ -1,3 +1,5 @@
+import { driveCanaryUrl, verifyDriveCanary } from './drive-canary.mjs';
+
 const api = 'https://koomean-proxy.meanchannel52.workers.dev/';
 const drive = 'https://drive.koomean.com';
 
@@ -47,6 +49,17 @@ function driveApiAvailable(payload) {
   });
 }
 
+const watchHealth = {
+  url: `${serviceUrls.watch}health`,
+  fresh: true,
+  readChecks(payload, httpStatus) {
+    const { database, processor } = payload?.checks ?? {};
+    if (typeof database !== 'boolean' || typeof processor !== 'boolean') return null;
+    const ok = database && processor;
+    return payload.ok === ok && httpStatus === (ok ? 200 : 503) ? { database, processor } : null;
+  },
+};
+
 const checks = {
   portal: [website(serviceUrls.portal, /^Koo Mean Portal$/i, 'main-content'), applications],
   blog: [website(serviceUrls.blog, /^Koo Mean Blog$/i, 'feed-main'), posts, articles],
@@ -55,7 +68,8 @@ const checks = {
     website(serviceUrls.watch, /^Koo Mean Watch\s*(?:\||$)/i, 'home-title'),
     { ...website(`${serviceUrls.watch}admin/login`, /· Koo Mean Watch$/i, 'login-heading'),
       id: 'login', label: 'หน้าเข้าสู่ระบบ Watch', labelEn: 'Watch owner sign-in page' },
-    { id: 'readiness', label: 'ฐานข้อมูลและตัวประมวลผล Watch', labelEn: 'Watch database and processor', url: null, required: true },
+    { id: 'database', label: 'ฐานข้อมูล Watch', labelEn: 'Watch database', url: null, required: true },
+    { id: 'processor', label: 'ตัวประมวลผลวิดีโอ Watch', labelEn: 'Watch video processor', url: null, required: true },
     { id: 'playback', label: 'การเล่นคลิปส่วนตัว', labelEn: 'Private playback', url: null, required: true },
   ],
   dashboard: [
@@ -84,7 +98,7 @@ const checks = {
     { id: 'drive_api', label: 'API สาธารณะของ Synology Drive', labelEn: 'Public Synology Drive API', fresh: true,
       url: `${drive}/webapi/entry.cgi?api=SYNO.API.Info&version=1&method=query&query=SYNO.API.Auth,SYNO.SynologyDrive.Index`,
       json: driveApiAvailable },
-    { id: 'database', label: 'ระบบข้อมูลภายใน Drive', labelEn: 'Internal Drive data services', url: null, required: true },
+    { id: 'database', label: 'การอ่านข้อมูล Synology Drive', labelEn: 'Synology Drive data reads', url: null, required: true },
   ],
 };
 
@@ -131,6 +145,12 @@ export function checksFor(service, env) {
     }
   }
   if (service.id === 'synology') {
+    const canary = driveCanaryUrl(env.STATUS_SYNOLOGY_CANARY_URL);
+    if (canary) {
+      return service.checks.map((check) => check.id === 'database' ? {
+        ...check, url: canary, verifyResponse: verifyDriveCanary,
+      } : check);
+    }
     const path = env.STATUS_SYNOLOGY_HEALTH_PATH;
     if (typeof path === 'string' && /^(?:\/[a-z0-9_-]+(?:\.[a-z0-9_-]+)*)+\/?$/i.test(path)) {
       return service.checks.map((check) => check.id === 'database' ? {
@@ -147,12 +167,7 @@ export function checksFor(service, env) {
     } : check);
   }
   if (service.id === 'watch' && env.STATUS_WATCH_HEALTH_ENABLED === 'true') {
-    return service.checks.map((check) => check.id === 'readiness' ? {
-      ...check,
-      url: `${serviceUrls.watch}health`,
-      fresh: true,
-      json: (payload) => payload?.ok === true && payload.checks?.database === true && payload.checks?.processor === true,
-    } : check);
+    return service.checks.map((check) => ['database', 'processor'].includes(check.id) ? { ...check, source: watchHealth } : check);
   }
   return service.checks;
 }

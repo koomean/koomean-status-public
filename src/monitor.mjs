@@ -37,12 +37,38 @@ function matchesRedirect(response, check) {
   }
 }
 
+async function isTunnelUnavailable(response, contentType) {
+  if (response.headers.get('cf-error-type') === '1033') return true;
+  if (!response.headers.has('cf-ray')) return false;
+  if (/^text\/plain\b/i.test(contentType)) {
+    return /^error code: 1033\r?\n?$/i.test(await readBody(response, { limit: 64 }));
+  }
+  if (!/^text\/html\b/i.test(contentType)) return false;
+  const html = await readBody(response, { limit: 8_192, stopWhen: (body) => /<\/h1\s*>/i.test(body) });
+  const heading = html.match(/<h1\b[^>]*>([\s\S]*?)<\/h1\s*>/i)?.[1]?.replace(/<[^>]*>/g, ' ').trim();
+  return /^Error\s+1033$/i.test(heading ?? '') && /<title>\s*Cloudflare Tunnel error\s*\|[^<]*\|\s*Cloudflare\s*<\/title>/i.test(html);
+}
+
 async function inspectResponse(response, check) {
   if (response.headers.get('cf-mitigated') === 'challenge' ||
       (check.bearerToken && [401, 403, 429].includes(response.status))) {
     return { status: 'unknown', detail: 'access_blocked' };
   }
   const contentType = response.headers.get('content-type') ?? '';
+  if (response.status === 530) {
+    const tunnelUnavailable = await isTunnelUnavailable(response, contentType);
+    return { status: 'outage', detail: tunnelUnavailable ? 'tunnel_unavailable' : 'http_error' };
+  }
+  if (check.readChecks && [200, 503].includes(response.status) && /^application\/json\b/i.test(contentType)) {
+    const body = await readBody(response, { limit: 1_024 });
+    try {
+      const checkResults = check.readChecks(JSON.parse(body), response.status);
+      if (checkResults) return { checkResults };
+    } catch {
+      // An invalid readiness response cannot confirm an individual dependency.
+    }
+    return { status: 'unknown', detail: 'unexpected_response' };
+  }
   if (response.status === 503 && check.sharedMaintenance && /^application\/json\b/i.test(contentType)) {
     const body = await readBody(response, { limit: 16_384 });
     try {
@@ -71,6 +97,7 @@ async function inspectResponse(response, check) {
   if (check.redirectTo && matchesRedirect(response, check)) return null;
   const expected = check.expectedHttpStatus === undefined ? response.ok : response.status === check.expectedHttpStatus;
   if (!expected && !response.ok && !redirectStatuses.includes(response.status)) return { status: 'outage', detail: 'http_error' };
+  if (expected && check.verifyResponse && await check.verifyResponse(response)) return null;
   if (expected && check.json && /^application\/json\b/i.test(contentType)) {
     if (check.corsOrigin && response.headers.get('access-control-allow-origin') !== check.corsOrigin) {
       return { status: 'outage', detail: 'cors_error' };
@@ -131,13 +158,24 @@ async function probe(check, fetcher, external) {
   return { ...observation, status: 'operational', detail: 'reachable' };
 }
 
+function readObservation(check, observations) {
+  const result = observations.get(check.source ?? check);
+  if (!check.source) return result;
+  const { checkResults, ...observation } = result;
+  if (!checkResults) return { ...observation, status: 'unknown' };
+  if (!checkResults[check.id]) return { ...observation, status: 'outage', detail: 'dependency_unavailable' };
+  return observation.latencyMs >= slowAfterMs
+    ? { ...observation, status: 'degraded', detail: 'slow_response' }
+    : { ...observation, status: 'operational', detail: 'reachable' };
+}
+
 function summarize(results, checks) {
   const configured = results.filter((result) => result.detail !== 'not_configured');
   const maintenance = configured.find((result) => result.status === 'maintenance');
   if (maintenance && configured.some((result) => ['operational', 'degraded'].includes(result.status))) return maintenance;
   const outage = configured.find((result) => result.status === 'outage');
   if (outage) {
-    if (configured.every((result) => result.status === 'outage')) return outage;
+    if (configured.every(({ status, detail }) => status === 'outage' || (status === 'unknown' && detail === 'tunnel_unavailable'))) return outage;
     return { status: 'degraded', detail: 'partial_failure' };
   }
   return maintenance
@@ -150,7 +188,7 @@ function summarize(results, checks) {
 
 export async function runChecks({ fetcher = fetch, env = {}, external = false } = {}) {
   const plans = services.map((service) => ({ id: service.id, checks: checksFor(service, env) }));
-  const queue = [...new Set(plans.flatMap((plan) => plan.checks))];
+  const queue = [...new Set(plans.flatMap((plan) => plan.checks.map((check) => check.source ?? check)))];
   const observations = new Map();
   let next = 0;
   await Promise.all(Array.from({ length: Math.min(5, queue.length) }, async () => {
@@ -163,7 +201,7 @@ export async function runChecks({ fetcher = fetch, env = {}, external = false } 
   return plans.map(({ id, checks }) => {
     const login = id === 'shorturl' ? observations.get(checks.find((check) => check.id === 'login')) : undefined;
     const results = checks.map((check) => {
-      const result = observations.get(check);
+      const result = readObservation(check, observations);
       if (check.id === 'redirect' && result.httpStatus === 503 && result.detail === 'http_error' &&
           login?.status === 'maintenance') {
         // The HEAD response has no body, so use the maintenance page from the same service.
