@@ -1,4 +1,5 @@
 import { driveCanaryUrl, verifyDriveCanary } from './drive-canary.mjs';
+import { watchPlaybackSource } from './watch-playback.mjs';
 
 const api = 'https://koomean-proxy.meanchannel52.workers.dev/';
 const drive = 'https://drive.koomean.com';
@@ -70,7 +71,7 @@ const checks = {
       id: 'login', label: 'หน้าเข้าสู่ระบบ Watch', labelEn: 'Watch owner sign-in page' },
     { id: 'database', label: 'ฐานข้อมูล Watch', labelEn: 'Watch database', url: null, required: true },
     { id: 'processor', label: 'ตัวประมวลผลวิดีโอ Watch', labelEn: 'Watch video processor', url: null, required: true },
-    { id: 'playback', label: 'การเล่นคลิปส่วนตัว', labelEn: 'Private playback', url: null, required: true },
+    { id: 'playback', label: 'การเล่นคลิปส่วนตัว', labelEn: 'Private playback', url: null, required: true, primaryOnly: true },
   ],
   dashboard: [
     website(serviceUrls.dashboard, /Koo Mean.*Admin Dashboard/i, 'google-button'), sharedDatabase, dashboardAuth,
@@ -166,8 +167,13 @@ export function checksFor(service, env) {
       json: (payload) => payload?.ok === true,
     } : check);
   }
-  if (service.id === 'watch' && env.STATUS_WATCH_HEALTH_ENABLED === 'true') {
-    return service.checks.map((check) => ['database', 'processor'].includes(check.id) ? { ...check, source: watchHealth } : check);
+  if (service.id === 'watch') {
+    const playback = watchPlaybackSource(env);
+    return service.checks.map((check) => {
+      if (check.id === 'playback' && playback) return { ...check, source: playback };
+      if (env.STATUS_WATCH_HEALTH_ENABLED === 'true' && ['database', 'processor'].includes(check.id)) return { ...check, source: watchHealth };
+      return check;
+    });
   }
   return service.checks;
 }

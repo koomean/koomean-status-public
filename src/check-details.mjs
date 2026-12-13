@@ -44,6 +44,14 @@ export function hasConfirmedOutage(checks) {
       (reason === 'http_error' && httpStatus >= 400 && httpStatus !== 408 && httpStatus !== 429));
 }
 
+export function primaryOnlyChecksMissing(details, descriptors = []) {
+  if (!Array.isArray(details) || !descriptors.some(({ primaryOnly }) => primaryOnly)) return false;
+  return descriptors.every(({ id, primaryOnly }) => {
+    const detail = details.find((entry) => entry?.id === id);
+    return primaryOnly ? !detail || detail.reason === 'not_configured' : detail?.status === 'operational';
+  });
+}
+
 export function expandDetails(descriptors = [], samples = [], now = Date.now()) {
   const readings = samples.flatMap(({ checks, checkedAt }) =>
     filterDetails(checks, descriptors).map((check) => ({ ...check, checkedAt }))

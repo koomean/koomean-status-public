@@ -130,7 +130,7 @@ async function probe(check, fetcher, external) {
     try {
       const url = new URL(check.url);
       if (check.fresh) url.searchParams.set('status_probe', crypto.randomUUID());
-      response = await fetcher(url.href, {
+      response = await (check.fetcher ?? fetcher)(url.href, {
         cache: 'no-store',
         method: check.method ?? 'GET',
         redirect: 'manual',
@@ -140,7 +140,7 @@ async function probe(check, fetcher, external) {
           ...(check.bearerToken && { Authorization: `Bearer ${check.bearerToken}` }) },
         signal: controller.signal,
       });
-      httpStatus = response.status;
+      if (!check.omitHttpStatus) httpStatus = response.status;
       return await inspectResponse(response, check);
     } catch {
       return { status: 'outage', detail: controller.signal.aborted ? 'timeout' : 'network_error' };
@@ -163,6 +163,7 @@ function readObservation(check, observations) {
   if (!check.source) return result;
   const { checkResults, ...observation } = result;
   if (!checkResults) return { ...observation, status: 'unknown' };
+  if (checkResults[check.id] === null) return { ...observation, status: 'unknown', detail: 'access_blocked' };
   if (!checkResults[check.id]) return { ...observation, status: 'outage', detail: 'dependency_unavailable' };
   return observation.latencyMs >= slowAfterMs
     ? { ...observation, status: 'degraded', detail: 'slow_response' }
@@ -217,9 +218,10 @@ export async function runChecks({ fetcher = fetch, env = {}, external = false } 
       checkedAt,
       latencyMs: latencies.length ? Math.max(...latencies) : null,
       detail,
-      checks: results.map(({ status, detail, httpStatus, reopenAt, latencyMs }, index) => {
-        return { id: checks[index].id, status, reason: detail, ...(httpStatus && { httpStatus }),
-          ...(Number.isInteger(latencyMs) && { latencyMs }), ...(reopenAt && { reopenAt }) };
+      checks: results.flatMap(({ status, detail, httpStatus, reopenAt, latencyMs }, index) => {
+        if (external && checks[index].primaryOnly && detail === 'not_configured') return [];
+        return [{ id: checks[index].id, status, reason: detail, ...(httpStatus && { httpStatus }),
+          ...(Number.isInteger(latencyMs) && { latencyMs }), ...(reopenAt && { reopenAt }) }];
       }),
     };
   });

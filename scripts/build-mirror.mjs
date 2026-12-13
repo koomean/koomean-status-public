@@ -3,7 +3,7 @@ import { join } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { runChecks } from '../src/monitor.mjs';
 import { services } from '../src/services.mjs';
-import { activeMaintenance, expandDetails, hasConfirmedOutage, independentCheckMaxAgeMs, reopeningDeadline } from '../src/check-details.mjs';
+import { activeMaintenance, expandDetails, hasConfirmedOutage, independentCheckMaxAgeMs, primaryOnlyChecksMissing, reopeningDeadline } from '../src/check-details.mjs';
 
 const minute = 60_000;
 const day = 1_440 * minute;
@@ -102,7 +102,8 @@ export function createSnapshot({ observations, primary, previous, now = Date.now
     const primaryComponent = primary?.components.find((item) => item?.id === id);
     const primaryAge = now - timestamp(primaryComponent?.checkedAt);
     const primaryFresh = primaryAge >= -minute && primaryAge <= independentCheckMaxAgeMs;
-    const inheritCurrent = check?.status === 'unknown' && check.detail === 'access_blocked' && primaryFresh &&
+    const inheritCurrent = check?.status === 'unknown' &&
+      (check.detail === 'access_blocked' || primaryOnlyChecksMissing(check.checks, descriptors)) && primaryFresh &&
       checkStates.includes(primaryComponent.status);
     const checkedAt = inheritCurrent ? primaryComponent.checkedAt : check?.checkedAt ?? null;
     const { days, counts, uptime } = historyFor({
