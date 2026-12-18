@@ -25,11 +25,16 @@ export function filterDetails(checks, descriptors = []) {
   if (!Array.isArray(checks)) return [];
   const known = new Set(descriptors.map(({ id }) => id));
   return checks.slice(0, descriptors.length).flatMap((check) => {
-    const { id, status, reason, httpStatus, reopenAt, latencyMs } = check ?? {};
+    const { id, status, reason, httpStatus, reopenAt, latencyMs, retryReason, firstLatencyMs } = check ?? {};
     if (!known.delete(id) || !checkStates.has(status) || !reasons.has(reason)) return [];
     const details = { id, status, reason };
     if (Number.isInteger(httpStatus) && httpStatus >= 100 && httpStatus <= 599) details.httpStatus = httpStatus;
     if (Number.isInteger(latencyMs) && latencyMs >= 0 && latencyMs <= 120_000) details.latencyMs = latencyMs;
+    if ((retryReason === 'timeout' || retryReason === 'network_error') &&
+        Number.isInteger(firstLatencyMs) && firstLatencyMs >= 0 && firstLatencyMs <= 120_000) {
+      details.retryReason = retryReason;
+      details.firstLatencyMs = firstLatencyMs;
+    }
     if (status === 'maintenance' && validReopenAt(reopenAt)) details.reopenAt = reopenAt;
     return [details];
   });

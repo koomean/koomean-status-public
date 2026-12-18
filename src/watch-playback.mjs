@@ -24,6 +24,10 @@ export function watchPlaybackSource(env) {
     },
     readChecks(payload, code) {
       if (code !== 200 || ![true, false, null].includes(payload?.playback)) return null;
+      if (payload.transport !== undefined) {
+        if (payload.playback !== null || !['timeout', 'network_error'].includes(payload.transport)) return null;
+        return { transport: payload.transport };
+      }
       return { playback: payload.playback };
     },
   };
@@ -71,8 +75,7 @@ async function validMp4Range(response, mediaType, firstBox) {
   return bytes?.length === 32 && firstBox.test(new TextDecoder().decode(bytes.subarray(4, 8)));
 }
 
-async function probePlayback({ clip, invite }, fetcher, storage, now) {
-  const signal = AbortSignal.timeout(6_000);
+async function probePlayback({ clip, invite }, fetcher, storage, now, signal) {
   const viewerCookieName = `__Host-watch-${clip}`;
   const digest = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(invite));
   const identity = btoa(String.fromCharCode(...new Uint8Array(digest)));
@@ -111,11 +114,15 @@ async function probePlayback({ clip, invite }, fetcher, storage, now) {
       !/^part-000000\.m4s\r?$/m.test(manifest)) return false;
 
   const range = { headers: { ...cookies, Range: 'bytes=0-31' } };
-  const [init, fragment] = await Promise.all([
+  const media = await Promise.allSettled([
     request(`${mediaPath}init.mp4`, range).then((response) => validMp4Range(response, 'video/mp4', /^ftyp$/)),
     request(`${mediaPath}part-000000.m4s`, range).then((response) => validMp4Range(response, 'video/iso.segment', /^(styp|sidx|moof)$/)),
   ]);
-  return init && fragment;
+  // A bad media response confirms failure even if the other request timed out.
+  if (media.some((result) => result.status === 'fulfilled' && !result.value)) return false;
+  const interrupted = media.find((result) => result.status === 'rejected');
+  if (interrupted) throw interrupted.reason;
+  return true;
 }
 
 export class WatchPlayback {
@@ -130,9 +137,16 @@ export class WatchPlayback {
     if (request.url !== internalUrl || request.method !== 'GET') return new Response(null, { status: 404 });
     const options = config(this.env);
     if (!options) return Response.json({ playback: null }, { headers });
-    this.pending ??= probePlayback(options, this.fetcher, this.storage, this.clock())
-      .catch(() => false)
-      .finally(() => { this.pending = undefined; });
-    return Response.json({ playback: await this.pending }, { headers });
+    if (!this.pending) {
+      const signal = AbortSignal.timeout(6_000);
+      this.pending = probePlayback(options, this.fetcher, this.storage, this.clock(), signal)
+        .then((playback) => ({ playback }))
+        .catch((error) => ({
+          playback: null,
+          transport: signal.aborted || error?.name === 'TimeoutError' ? 'timeout' : 'network_error',
+        }))
+        .finally(() => { this.pending = undefined; });
+    }
+    return Response.json(await this.pending, { headers });
   }
 }

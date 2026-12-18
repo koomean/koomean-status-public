@@ -20,18 +20,22 @@
   <header class="site-header">
     <div class="wrap header-inner">
       <a class="brand" href="./" aria-label="หน้าหลัก Koo Mean Status" data-i18n-label="brand">
-        <span class="brand-mark" aria-hidden="true">K</span>
+        <svg class="brand-mark" viewBox="0 0 36 36" fill="none" aria-hidden="true">
+          <rect width="36" height="36" rx="11" fill="#305bef"/>
+          <path d="M5 19h6l4-10 5 18 4-11 2 3h5" stroke="white" stroke-width="2.8" stroke-linecap="round" stroke-linejoin="round"/>
+        </svg>
         <span>Koo Mean <span class="brand-detail">Status</span></span>
       </a>
       <nav class="site-nav" aria-label="ส่วนต่าง ๆ ในหน้านี้" data-i18n-label="nav">
         <a href="#services" data-i18n="servicesNav">บริการ</a>
         <a href="#incidents" data-i18n="incidentsNav">เหตุขัดข้อง</a>
+        <a href="#maintenance" data-i18n="maintenanceNav">ซ่อมบำรุง</a>
       </nav>
       <div class="header-actions">
         <a class="portal-link" href="https://koomean.com/" data-i18n="portal">ไปที่ Portal</a>
         <details id="preferences" class="preferences" hidden>
           <summary aria-label="การแสดงผล" data-i18n-label="preferences">
-            <span class="settings-icon" aria-hidden="true">⚙</span>
+            <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3 7h4m4 0h10M3 17h10m4 0h4"/><circle cx="9" cy="7" r="2.5"/><circle cx="15" cy="17" r="2.5"/></svg>
             <span class="settings-label" data-i18n="preferences">การแสดงผล</span>
           </summary>
           <div class="preferences-panel">
@@ -58,43 +62,38 @@
   </header>
 
   <main id="main" class="wrap">
-    <div class="intro">
-      <h1 data-i18n="pageHeading">สถานะบริการ</h1>
-      <button id="refresh" class="refresh-button" type="button">
-        <span id="refresh-icon" class="refresh-icon" aria-hidden="true">↻</span>
-        <span data-i18n="refresh">รีเฟรชสถานะ</span>
-      </button>
-    </div>
-
     <section id="overview" class="overview" data-state="unknown" aria-labelledby="overall-title">
-      <div class="overview-main">
-        <div class="overview-copy">
-          <div class="overview-signal">
-            <span id="overall-mark" class="signal-mark" aria-hidden="true">…</span>
-            <p id="overview-state" data-i18n="checking">กำลังตรวจสอบ</p>
-          </div>
-          <h2 id="overall-title" data-i18n="loadingStatus">กำลังโหลดสถานะ</h2>
+      <div class="overview-copy">
+        <div class="signal">
+          <span id="overall-mark" class="signal-mark" aria-hidden="true"></span>
+          <h1 id="overall-title" data-i18n="loadingStatus">กำลังโหลดสถานะ</h1>
+        </div>
+        <div class="overview-stats">
+          <strong id="board-count"></strong>
           <p id="overall-message" data-i18n="loadingResults">กำลังดึงผลตรวจล่าสุด</p>
-          <div id="overview-reopening" hidden></div>
         </div>
-        <div id="overview-board" class="overview-board" hidden>
-          <div class="board-heading">
-            <span data-i18n="workingServices">บริการที่ทำงานปกติ</span>
-            <span id="board-count" class="board-count"></span>
-          </div>
-          <div id="board-segments" class="board-segments" aria-hidden="true"></div>
-          <ul id="board-legend" class="board-legend"></ul>
+        <ul id="board-legend" hidden></ul>
+        <div id="overview-reopening" hidden></div>
+        <div class="overview-footer">
+          <p id="last-checked" data-i18n="loadingTime">กำลังโหลดเวลา</p>
+          <button id="refresh" class="refresh-button" type="button" data-i18n-label="refresh">
+            <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M20 11a8.2 8.2 0 1 0-2.3 6.7M20 4v7h-7"/></svg>
+            <span data-i18n="refresh">รีเฟรชสถานะ</span>
+          </button>
+          <span id="overview-count"></span>
         </div>
       </div>
-      <div class="overview-footer">
-        <p id="last-checked" data-i18n="loadingTime">กำลังโหลดเวลา</p>
-        <p id="overview-count"></p>
-      </div>
+      <figure class="latency" id="latency" hidden>
+        <figcaption><span data-i18n="median">ค่ามัธยฐานเวลาตอบกลับ</span><strong id="latency-value"></strong></figcaption>
+        <div id="latency-graph"></div>
+        <div id="latency-axis"></div>
+      </figure>
     </section>
     <p id="announcement" class="visually-hidden" role="status" aria-live="polite" aria-atomic="true"></p>
     <noscript><p class="empty-state">เปิดใช้ JavaScript เพื่อดูผลตรวจและประกาศล่าสุด / <span lang="en">Enable JavaScript to view status and updates.</span></p></noscript>
 
     <section id="live-visitors" class="live-visitors" aria-labelledby="live-visitors-heading" hidden>
+      <svg class="visitors-icon" viewBox="0 0 24 24" aria-hidden="true"><circle cx="9" cy="8" r="3.2"/><path d="M2.5 20v-1a5 5 0 0 1 5-5h3a5 5 0 0 1 5 5v1m.5-15a3 3 0 0 1 0 6m1 3a5 5 0 0 1 4.5 5v1"/></svg>
       <div class="live-visitors-intro">
         <h2 id="live-visitors-heading" data-i18n="liveVisitors">ผู้ใช้งานออนไลน์</h2>
         <p id="live-visitors-message"></p>
@@ -114,12 +113,30 @@
     <section id="services" class="section" aria-labelledby="services-heading">
       <div class="section-heading">
         <h2 id="services-heading" data-i18n="servicesHeading">บริการทั้งหมด</h2>
-        <p data-i18n="servicesHint">กดชื่อบริการเพื่อเปิดเว็บ หรือกดปุ่มรายละเอียดเพื่อดูผลตรวจแต่ละส่วน</p>
+        <div id="service-filters" class="filters" role="group" data-i18n-label="filterServices"></div>
+      </div>
+      <div class="list-heading" aria-hidden="true">
+        <span data-i18n="serviceName">บริการ</span>
+        <span data-i18n="currentStatus">สถานะตอนนี้</span>
+        <span data-i18n="latencyCol">ตอบกลับ</span>
+        <span data-i18n="last30">ประวัติ 30 วัน</span>
+        <span data-i18n="uptime">เข้าถึงได้</span>
       </div>
       <div id="service-groups">
         <p class="empty-state" data-i18n="loadingServices">กำลังโหลดรายการบริการ</p>
       </div>
+      <div id="history-key" class="history-key"></div>
     </section>
+
+    <details class="guide">
+      <summary data-i18n="howToRead">วิธีอ่านประวัติและผลตรวจ</summary>
+      <div class="guide-copy">
+        <p data-i18n="guideHistory"></p>
+        <p data-i18n="guideUptime"></p>
+        <p data-i18n="guideTiming"></p>
+        <p data-i18n="guideSources"></p>
+      </div>
+    </details>
 
     <div class="updates-layout">
       <section id="incidents" class="section" aria-labelledby="incidents-heading">

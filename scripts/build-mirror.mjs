@@ -3,17 +3,19 @@ import { join } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { runChecks } from '../src/monitor.mjs';
 import { services } from '../src/services.mjs';
-import { activeMaintenance, expandDetails, hasConfirmedOutage, independentCheckMaxAgeMs, primaryOnlyChecksMissing, reopeningDeadline } from '../src/check-details.mjs';
+import { rowFromCounts, summarizeDay, uptimeFor } from '../src/history.mjs';
+import { activeMaintenance, checkStates, expandDetails, filterDetails, hasConfirmedOutage, independentCheckMaxAgeMs, primaryOnlyChecksMissing, reopeningDeadline } from '../src/check-details.mjs';
 
 const minute = 60_000;
 const day = 1_440 * minute;
 const historyDays = 30;
 const staleAfterMinutes = 24;
+const primaryMaxAge = 16 * minute;
 const sampleSlot = 5 * minute;
 const timestamp = (date) => Date.parse(date);
 const iso = (time) => new Date(time).toISOString();
 const thaiDate = (time) => iso(time + 7 * 60 * minute).slice(0, 10);
-const checkStates = ['operational', 'degraded', 'outage', 'maintenance'];
+const dailyFields = ['operational', 'degraded', 'outage', 'maintenance', 'unconfirmed', 'slow', 'recovered', 'partial', 'slow_degraded'];
 const knownServices = new Set(services.map(({ id }) => id));
 const assets = ['index.html', 'styles.css', 'status.js', 'status-i18n.js', 'status-preferences.js', 'presence.js', 'status-icon.png', 'status-regular.woff2', 'status-semibold.woff2', 'font-license.txt'];
 const primaryDefault = 'https://status.koomean.com/';
@@ -50,67 +52,133 @@ function maintenanceFrom(snapshot, now) {
   });
 }
 
-function historyFor({ prior, check, previous, primary, now }) {
-  const priorDays = new Map((Array.isArray(prior?.days) ? prior.days : []).map((entry) => [entry?.date, entry]));
-  const inherited = new Map();
-  for (const component of [previous, primary]) {
-    for (const { date, status } of Array.isArray(component?.days) ? component.days.filter(Boolean) : []) {
-      if (checkStates.includes(status)) inherited.set(date, status);
-    }
+const list = (items) => Array.isArray(items) ? items : [];
+const daysByDate = (component) => new Map(list(component?.days).map((entry) => [entry?.date, entry]));
+const samples = (row) => row.operational + row.degraded + row.outage + row.maintenance + row.unconfirmed;
+
+function mirrorDay(date, prior, now) {
+  const empty = { date, slot: -1, operational: 0, degraded: 0, outage: 0, maintenance: 0,
+    unconfirmed: 0, slow: 0, recovered: 0, partial: 0, slow_degraded: 0 };
+  const slot = prior?.slot;
+  if (!Number.isSafeInteger(slot) || slot < 0 || slot * sampleSlot > now + minute || thaiDate(slot * sampleSlot) !== date) return empty;
+  const row = { date, slot };
+  for (const key of dailyFields) {
+    // Migration from the former four-counter Pages artifact.
+    const value = prior[key] ?? 0;
+    if (!Number.isInteger(value) || value < 0 || value > 288) return empty;
+    row[key] = value;
   }
+  if (samples(row) > 288 || row.slow > row.operational || row.recovered > row.operational ||
+      row.partial + row.slow_degraded > row.degraded) return empty;
+  return row;
+}
+
+function countObservation(row, check) {
+  const time = timestamp(check.checkedAt);
+  const slot = Math.floor(time / sampleSlot);
+  if (slot <= row.slot || thaiDate(time) !== row.date) return;
+  row.slot = slot;
+  row[check.status === 'unknown' ? 'unconfirmed' : check.status]++;
+  const details = list(check.checks);
+  if (check.status === 'operational') {
+    if (details.some(({ reason }) => reason === 'slow_response')) row.slow++;
+    if (details.some(({ retryReason }) => retryReason)) row.recovered++;
+  } else if (check.status === 'degraded') {
+    if (details.some(({ status }) => status === 'outage')) row.partial++;
+    else if (details.some(({ reason }) => reason === 'slow_response') &&
+      details.every(({ status, reason }) => status === 'operational' || (status === 'degraded' && reason === 'slow_response'))) row.slow_degraded++;
+  }
+}
+
+function withFailure(day, example, descriptors, now) {
+  if (!example || !['worker', 'external'].includes(example.source)) return day;
+  const time = timestamp(example.checkedAt);
+  if (!Number.isFinite(time) || time > now + minute || thaiDate(time) !== day.date) return day;
+  const checks = filterDetails(example.checks, descriptors).filter((item) => item.status === 'outage');
+  if (checks.length && ['degraded', 'outage'].includes(day.status)) {
+    day.failure = { source: example.source, checkedAt: iso(time), checks };
+  }
+  return day;
+}
+
+function historyFor({ prior, check, previous, primary, currentPrimary, now, descriptors }) {
+  const independent = daysByDate(prior);
+  const saved = daysByDate(previous);
+  const published = daysByDate(primary);
+  const today = thaiDate(now);
   const counts = [];
-  let available = 0;
-  let total = 0;
-  const dates = Array.from({ length: historyDays }, (_, index) => thaiDate(now - (historyDays - 1 - index) * day));
-  const days = dates.map((date) => {
-    const last = priorDays.get(date);
-    const slot = check && Math.floor(timestamp(check.checkedAt) / sampleSlot);
-    const entry = { date, slot: Number.isInteger(last?.slot) ? last.slot : -1 };
-    for (const status of checkStates) entry[status] = Number.isInteger(last?.[status]) && last[status] >= 0 && last[status] <= 288 ? last[status] : 0;
-    if (slot > entry.slot && checkStates.includes(check.status) && thaiDate(timestamp(check.checkedAt)) === date) {
-      entry[check.status]++;
-      entry.slot = slot;
+  const days = Array.from({ length: historyDays }, (_, index) => {
+    const date = thaiDate(now - (historyDays - 1 - index) * day);
+    const row = mirrorDay(date, independent.get(date), now);
+    if (check) countObservation(row, check);
+    if (samples(row)) counts.push(row);
+
+    // The Worker already counts external reports. Keep our counters independent
+    // so we can switch sources without adding those samples a second time.
+    const main = rowFromCounts(published.get(date)?.counts);
+    if (main && samples(main) && (currentPrimary || date < today || !samples(row))) return withFailure(summarizeDay(date, [main]), published.get(date).failure, descriptors, now);
+    const last = rowFromCounts(saved.get(date)?.counts);
+    if (last && samples(last) && (date < today || !samples(row))) return withFailure(summarizeDay(date, [last]), saved.get(date).failure, descriptors, now);
+    if (samples(row)) {
+      const failure = check?.checks.some((entry) => entry.status === 'outage') && thaiDate(timestamp(check.checkedAt)) === date
+        ? { ...check, source: 'external' } : saved.get(date)?.failure;
+      return withFailure(summarizeDay(date, [row]), failure, descriptors, now);
     }
-    const seen = entry.operational + entry.degraded + entry.outage;
-    if (!seen && !entry.maintenance) return { date, status: inherited.get(date) ?? 'unknown' };
-    counts.push(entry);
-    available += entry.operational + entry.degraded;
-    total += seen;
-    let status = entry.outage > 0 && entry.outage === seen && !entry.maintenance
-      ? 'outage' : entry.outage || entry.degraded ? 'degraded' : entry.maintenance ? 'maintenance' : 'operational';
-    const earlier = inherited.get(date);
-    if (earlier && earlier !== status) {
-      status = [earlier, status].every((state) => state === 'operational' || state === 'maintenance') ? 'maintenance' : 'degraded';
+    // Older snapshots contain a color only. They cannot supply counts or uptime.
+    for (const old of [published.get(date), saved.get(date)]) {
+      if (!old?.counts && checkStates.has(old?.status) && old.status !== 'unknown') return { date, status: old.status };
     }
-    return { date, status };
+    return summarizeDay(date, []);
   });
-  return { days, counts, uptime: total ? Math.round(available * 10_000 / total) / 100 : null };
+  return { days, counts, uptime: uptimeFor(days) };
+}
+
+function recentFor({ check, previous, primary, descriptors, now }) {
+  const slots = new Map();
+  function add(entry, source) {
+    if (!entry || !['worker', 'external'].includes(source) || !checkStates.has(entry.status)) return;
+    const time = timestamp(entry.checkedAt);
+    if (!(time >= now - 2 * primaryMaxAge && time <= now + minute)) return;
+    const key = source + Math.floor(time / sampleSlot);
+    if (slots.has(key) && timestamp(slots.get(key).checkedAt) >= time) return;
+    const latency = entry.latencyMs;
+    slots.set(key, { source, checkedAt: iso(time), status: entry.status,
+      latencyMs: Number.isInteger(latency) && latency >= 0 && latency <= 120_000 ? latency : null,
+      checks: filterDetails(entry.checks, descriptors) });
+  }
+  for (const entry of list(primary?.recent)) add(entry, entry?.source);
+  if (!slots.size) {
+    for (const entry of list(previous?.recent)) if (entry?.source === 'external') add(entry, 'external');
+  }
+  add(check, 'external');
+  return [...slots.values()].sort((a, b) => timestamp(b.checkedAt) - timestamp(a.checkedAt)).slice(0, 8);
 }
 
 export function createSnapshot({ observations, primary, previous, now = Date.now() }) {
+  const currentPrimary = timestamp(primary?.generatedAt) >= now - primaryMaxAge;
   const annunciations = primary && (!previous || timestamp(primary.generatedAt) >= timestamp(previous.generatedAt)) ? primary : previous;
   const incidents = incidentsFrom(annunciations, now);
   const maintenance = maintenanceFrom(annunciations, now);
   const checking = new Map(observations.filter(({ checkedAt, status }) =>
     timestamp(checkedAt) >= now - staleAfterMinutes * minute && timestamp(checkedAt) <= now + minute &&
-    (checkStates.includes(status) || status === 'unknown')
+    checkStates.has(status)
   ).map((check) => [check.id, check]));
   const history = {};
   const components = services.map(({ id, name, group, description, descriptionEn, url, checks: descriptors }) => {
-    const check = checking.get(id);
+    const reading = checking.get(id);
+    const check = reading && { ...reading, checks: filterDetails(reading.checks, descriptors) };
     const prior = previous?.mirrorHistory?.[id];
     const primaryComponent = primary?.components.find((item) => item?.id === id);
+    const previousComponent = previous?.components.find((item) => item?.id === id);
     const primaryAge = now - timestamp(primaryComponent?.checkedAt);
     const primaryFresh = primaryAge >= -minute && primaryAge <= independentCheckMaxAgeMs;
     const inheritCurrent = check?.status === 'unknown' &&
       (check.detail === 'access_blocked' || primaryOnlyChecksMissing(check.checks, descriptors)) && primaryFresh &&
-      checkStates.includes(primaryComponent.status);
+      checkStates.has(primaryComponent.status) && primaryComponent.status !== 'unknown';
     const checkedAt = inheritCurrent ? primaryComponent.checkedAt : check?.checkedAt ?? null;
-    const { days, counts, uptime } = historyFor({
-      prior, check, now,
-      previous: previous?.components.find((item) => item?.id === id),
-      primary: primaryComponent,
-    });
+    const observationsForService = { check, previous: previousComponent, primary: primaryComponent, now };
+    const { days, counts, uptime } = historyFor({ prior, currentPrimary, descriptors, ...observationsForService });
+    const recent = recentFor({ ...observationsForService, primary: currentPrimary ? primaryComponent : null, descriptors });
     const last = prior?.latest;
     const checkTime = timestamp(checkedAt);
     let status = inheritCurrent ? primaryComponent.status : check?.status ?? 'unknown';
@@ -125,13 +193,14 @@ export function createSnapshot({ observations, primary, previous, now = Date.now
     if (windows.length) status = 'maintenance';
     else if (['operational', 'unknown'].includes(status) && incidents.some((incident) => !incident.resolvedAt && incident.components.includes(id))) status = 'degraded';
     const primaryChecks = Array.isArray(primaryComponent?.checks) ? primaryComponent.checks.flatMap((detail) => {
-      const age = now - timestamp(detail.checkedAt);
-      return age >= -minute && age < 16 * minute ? [{ checks: [detail], checkedAt: detail.checkedAt }] : [];
+      const age = now - timestamp(detail?.checkedAt);
+      return age >= -minute && age < primaryMaxAge ? [{ checks: [detail], checkedAt: iso(now - age) }] : [];
     }) : [];
     const externalChecks = check ? [{ checks: check.checks, checkedAt: check.checkedAt }] : [];
     const details = expandDetails(descriptors, [...externalChecks, ...primaryChecks], now);
     return { id, name, group, description, descriptionEn, ...(url && { url }), status, checkedAt, days,
-      uptime: inheritCurrent ? primaryComponent.uptime : uptime, checks: details,
+      uptime: uptime ?? (inheritCurrent && Number.isFinite(primaryComponent.uptime) && primaryComponent.uptime >= 0 &&
+        primaryComponent.uptime <= 100 ? primaryComponent.uptime : null), checks: details, recent,
       reopenAt: reopeningDeadline(status, details, windows) };
   });
   return { generatedAt: iso(now), staleAfterMinutes, components, incidents, maintenance, mirrorHistory: history };

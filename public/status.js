@@ -1,7 +1,7 @@
 "use strict";
 
-const overviewMarks = { operational: "✓", degraded: "!", outage: "!", maintenance: "◷", unknown: "?" };
-const groupIcons = new Map([["Websites", "web"], ["Platform", "platform"], ["Infrastructure", "storage"]]);
+const overviewMarks = { operational: "operational", degraded: "alert", outage: "alert", maintenance: "maintenance", unknown: "alert" };
+const knownGroups = new Set(["Websites", "Platform", "Infrastructure"]);
 const incidentTones = { investigating: "degraded", identified: "degraded", monitoring: "maintenance", resolved: "operational" };
 const defaultStaleMinutes = 15;
 const timeZone = "Asia/Bangkok";
@@ -164,40 +164,170 @@ function makeDetail(containerId, id, className, open = false) {
   return node;
 }
 
-function historyStrip(days) {
-  const sorted = listed(days)
-    .filter(({ date }) => typeof date === "string" && /^\d{4}-\d{2}-\d{2}$/.test(date) && Number.isFinite(dateMs(date)))
-    .sort((first, second) => first.date.localeCompare(second.date))
-    .slice(-90);
-  if (!sorted.length) return;
+function svg(tag, attributes = {}) {
+  const node = document.createElementNS("http://www.w3.org/2000/svg", tag);
+  for (const [name, value] of Object.entries(attributes)) node.setAttribute(name, value);
+  return node;
+}
 
-  const group = element("div", "history");
-  const heading = element("div", "history-heading");
-  heading.append(element("span", "", t("dailyResults")));
-  if (sorted.length > 1) heading.append(element("span", "", plural("dayCount", sorted.length)));
-  group.append(heading);
+const iconPaths = {
+  portal: "M3 3h7v7H3zM14 3h7v7h-7zM3 14h7v7H3zM14 14h7v7h-7z",
+  blog: "M4 3h13v15a3 3 0 0 0 3 3H6a2 2 0 0 1-2-2zM17 8h4v11q0 2-2 2M8 8h5m-5 4h5m-5 4h3",
+  link: "M9 15l6-6M6 12l-1.5 1.5a4.25 4.25 0 0 0 6 6L14 16M10 8l3.5-3.5a4.25 4.25 0 0 1 6 6L18 12",
+  watch: "M4 4h16q2 0 2 2v12q0 2-2 2H4q-2 0-2-2V6q0-2 2-2ZM10 8.5l6 3.5-6 3.5z",
+  lunav: "M2 12Q12-3 22 12 12 27 2 12ZM15.5 12a3.5 3.5 0 1 1-7 0 3.5 3.5 0 1 1 7 0",
+  terms: "M5 2.5h9l5 5v14H5zM14 3v5h5M9 12h6m-6 4h4",
+  privacy: "M12 2l8 3v6q0 6-8 11-8-5-8-11V5zM8.5 11.5l2.5 2.5 5-5",
+  shorturl: "M13 3h8v8m0-8L10 14M9 5H5q-2 0-2 2v12q0 2 2 2h12q2 0 2-2v-4",
+  dashboard: "M3 3h8v11H3zM15 3h6v6h-6zM3 18h8v3H3zM15 13h6v8h-6z",
+  api: "M7 6l-6 6 6 6m10-12 6 6-6 6M14 4l-4 16",
+  synology: "M3 13l3-9h12l3 9v6q0 1-1 1H4q-1 0-1-1zM3 13h18M7 16.5h.1m3.9 0h.1",
+  external: "M7 17L17 7M7 7h10v10",
+  operational: "M5 12l5 5 9-10",
+  maintenance: "M12 5v7l4 3",
+  alert: "M12 5v9m0 4v.2",
+  left: "M15 6l-6 6 6 6",
+  right: "M9 6l6 6-6 6",
+};
 
-  const bars = element("div", "history-bars");
-  const dayCounts = {};
-  for (const day of sorted) {
-    const state = rowStatus(day.status);
-    const dayLabel = dayFormat.format(dateMs(day.date));
-    const bar = element("span");
-    bar.dataset.state = state;
-    bar.title = `${dayLabel} · ${statusLabel(state)}`;
-    bar.setAttribute("aria-hidden", "true");
-    bars.append(bar);
-    dayCounts[state] = (dayCounts[state] || 0) + 1;
+function icon(name) {
+  const node = svg("svg", { viewBox: "0 0 24 24", "aria-hidden": "true" });
+  node.append(svg("path", { d: iconPaths[name] ?? iconPaths.portal }));
+  return node;
+}
+
+const dayKeys = { operational: "status.operational", degraded: "mixedDay", outage: "fullDay",
+  maintenance: "status.maintenance", unknown: "noData", notice: "notice" };
+const dayState = (value) => Object.hasOwn(dayKeys, value) ? value : "unknown";
+const selections = new Map();
+let activeFilter = "all";
+const ms = (duration) => Number.isInteger(duration) && duration >= 0
+  ? t("shortMs", { duration: duration.toLocaleString(i18n.locale(language)) }) : "—";
+const clockTime = (value) => new Intl.DateTimeFormat(i18n.locale(language),
+  { hour: "2-digit", minute: "2-digit", timeZone, hourCycle: "h23" }).format(dateMs(value));
+
+function dayReport(day, service) {
+  const report = element("div", "day-report");
+  report.setAttribute("aria-live", "polite");
+  const state = dayState(day.status);
+  const counts = day.counts;
+  report.append(pill(state, t(dayKeys[state])));
+  const dayStart = dateMs(day.date + "T00:00:00+07:00");
+  for (const incident of service.incidents) {
+    if (dateMs(incident.startedAt) >= dayStart + 86400000 || dateMs(incident.resolvedAt) <= dayStart) continue;
+    const link = element("a", "day-incident", t("incidentsHeading") + " · " + incident.title);
+    link.href = "#incident-" + encodeURIComponent(incident.id);
+    link.addEventListener("click", () => {
+      const target = get("incident-" + incident.id);
+      if (target) target.open = true;
+    });
+    report.append(link);
   }
+  if (!counts) {
+    report.append(element("p", "", t("noCounts")));
+    return report;
+  }
+  const { operational, degraded, outage, maintenance, unknown, legacy, slow, recovered } = counts;
+  const total = operational + degraded + outage + maintenance + unknown;
+  report.append(element("strong", "day-total", t("dayTotal", { count: total })));
+  if (!total) return report;
+  const grid = element("dl", "count-grid");
+  const columns = [["countPassed", operational], ["countPartial", degraded - legacy], ["countDown", outage],
+    ["status.maintenance", maintenance], ["status.unknown", unknown], ["notice", legacy]];
+  for (const [key, value] of columns) {
+    if (!value && ["status.maintenance", "status.unknown", "notice"].includes(key)) continue;
+    const field = element("div");
+    field.append(element("dt", "", t(key)), element("dd", "", value));
+    grid.append(field);
+  }
+  report.append(grid);
+  if (Number.isFinite(dateMs(day.failure?.checkedAt)) && listed(day.failure.checks).length) {
+    const evidence = element("div", "failure");
+    evidence.append(element("strong", "", t("lastFailure")),
+      element("span", "", clockTime(day.failure.checkedAt) + " · " + t(day.failure.source)));
+    for (const check of day.failure.checks) {
+      const match = service.checks.find((item) => item.id === check.id);
+      const label = language === "en" ? match?.labelEn : match?.label;
+      const http = check.httpStatus ? t("statusHttpCode", { code: check.httpStatus }) : "";
+      const duration = Number.isInteger(check.latencyMs) ? ms(check.latencyMs) : "";
+      evidence.append(element("p", "", [label || check.id, t("reason." + check.reason), http, duration].filter(Boolean).join(" · ")));
+    }
+    report.append(evidence);
+  }
+  for (const [key, count] of [["slowCount", slow], ["recoveredCount", recovered], ["legacyNote", legacy]]) {
+    if (count) report.append(element("p", "day-note", t(key, { count })));
+  }
+  return report;
+}
 
-  const summary = Object.entries(dayCounts).map(([state, count]) => plural("statusDays", count, { status: statusLabel(state) })).join(", ");
-  group.append(element("span", "visually-hidden", summary), bars);
-
-  const range = element("div", "history-range");
-  range.append(element("span", "", dayFormat.format(dateMs(sorted[0].date))));
-  if (sorted.length > 1) range.append(element("span", "", dayFormat.format(dateMs(sorted.at(-1).date))));
-  group.append(range);
-  return group;
+function historyStrip(service, panel, selection, open) {
+  const days = listed(service.days).filter(({ date }) =>
+    /^\d{4}-\d\d-\d\d$/.test(date) && Number.isFinite(dateMs(date)))
+    .sort((a, b) => a.date.localeCompare(b.date)).slice(-30);
+  const bars = element("div", "history-bars");
+  if (!days.length) {
+    panel.append(element("p", "", t("noDailyHistory")));
+    return bars;
+  }
+  bars.setAttribute("role", "group");
+  bars.setAttribute("aria-label", t("selectDay"));
+  const heading = element("div", "panel-heading");
+  heading.append(element("h3", "", t("dailyResults")));
+  const controls = element("div", "day-controls");
+  const date = element("time");
+  const [prev, next] = ["left", "right"].map((dir) => {
+    const button = element("button", "go-day");
+    button.type = "button";
+    button.setAttribute("aria-label", t(dir === "left" ? "previousDay" : "nextDay"));
+    button.append(icon(dir));
+    return button;
+  });
+  controls.append(prev, date, next);
+  heading.append(controls);
+  panel.append(heading);
+  let index = days.findIndex((day) => day.date === selection.date);
+  const select = (i, reveal = true) => {
+    if (!days[i]) return;
+    index = i;
+    const day = days[i];
+    if (reveal) {
+      selection.date = day.date;
+      open(true);
+    }
+    date.textContent = dayFormat.format(dateMs(day.date));
+    date.dateTime = day.date;
+    prev.disabled = i === 0;
+    next.disabled = i === days.length - 1;
+    Array.from(bars.children).forEach((button, j) => {
+      button.tabIndex = i === j ? 0 : -1;
+      button.setAttribute("aria-pressed", String(i === j));
+    });
+    const report = dayReport(day, service);
+    if (panel.lastElementChild === heading) panel.append(report);
+    else panel.lastElementChild.replaceWith(report);
+  };
+  days.forEach((day, i) => {
+    const state = dayState(day.status);
+    const button = element("button", "day-button");
+    button.type = "button";
+    button.dataset.state = state;
+    const caption = dayFormat.format(dateMs(day.date)) + " · " + t(dayKeys[state]);
+    button.setAttribute("aria-label", caption);
+    button.dataset.caption = caption;
+    button.addEventListener("click", () => select(i));
+    bars.append(button);
+  });
+  bars.addEventListener("keydown", (event) => {
+    const keys = { ArrowLeft: index - 1, ArrowRight: index + 1, Home: 0, End: days.length - 1 };
+    if (!Object.hasOwn(keys, event.key)) return;
+    event.preventDefault();
+    select(keys[event.key]);
+    bars.children[index].focus({ preventScroll: true });
+  });
+  prev.addEventListener("click", () => select(index - 1));
+  next.addEventListener("click", () => select(index + 1));
+  select(index < 0 ? days.length - 1 : index, false);
+  return bars;
 }
 
 function serviceAddress(value) {
@@ -210,31 +340,60 @@ function serviceAddress(value) {
   }
 }
 
-function diagnosticList(checks) {
-  const section = element("section", "diagnostics");
-  section.append(element("h4", "diagnostics-heading", t("componentChecks")));
-  if (!checks.length) {
-    section.append(element("p", "", t("noComponentChecks")));
-    return section;
+function diagnosticList(service, selection) {
+  const panel = element("section", "diagnostics");
+  const heading = element("div", "panel-heading");
+  heading.append(element("h3", "", t("componentChecks")));
+  const picker = element("select", "run-picker");
+  picker.setAttribute("aria-label", t("run"));
+  const runs = listed(service.recent).filter((run) => ["worker", "external"].includes(run.source) && Number.isFinite(dateMs(run.checkedAt)));
+  picker.add(new Option(t("currentRun"), ""));
+  for (const run of runs) {
+    picker.add(new Option(clockTime(run.checkedAt) + " · " + t(run.source) + " · " + statusLabel(rowStatus(run.status)), run.source + run.checkedAt));
   }
-  const list = element("ul", "diagnostics-list");
-  const milliseconds = new Intl.NumberFormat(i18n.locale(language));
-  for (const check of checks) {
-    const row = element("li", "diagnostic");
-    const label = language === "en" ? (check.labelEn || check.label) : check.label;
-    row.append(element("strong", "diagnostic-name", label), pill(rowStatus(check.status)));
-    const key = `reason.${check.reason}`;
-    const copy = t(key) === key ? t("reason.not_checked") : t(key);
-    const code = Number.isInteger(check.httpStatus) &&
-      (check.reason === "slow_response" || (check.status !== "operational" && check.httpStatus >= 400))
-      ? t("statusHttpCode", { code: check.httpStatus }) : "";
-    const duration = Number.isInteger(check.latencyMs) && check.latencyMs >= 0
-      ? t("statusResponseTime", { duration: milliseconds.format(check.latencyMs) }) : "";
-    row.append(element("span", "diagnostic-reason", [copy, code, duration].filter(Boolean).join(" · ")));
-    list.append(row);
-  }
-  section.append(list);
-  return section;
+  picker.value = selection.run || "";
+  if (picker.selectedIndex < 0) picker.selectedIndex = 0;
+  if (runs.length) heading.append(picker);
+  const body = element("div");
+  const draw = () => {
+    selection.run = picker.value;
+    const run = runs[picker.selectedIndex - 1];
+    const current = service.checks;
+    const items = run ? listed(run.checks).map((entry) => ({
+      ...current.find((c) => c.id === entry.id), httpStatus: null, latencyMs: null, retryReason: null,
+      ...entry, checkedAt: run.checkedAt,
+    })) : current;
+    const list = element("ul", "diagnostics-list");
+    body.replaceChildren(list);
+    if (!run && service.status === "degraded" && !items.some((c) => c.status === "outage")) {
+      body.prepend(element("p", "explanation", t(service.affected ? "openNotice" : "partialSource")));
+    }
+    if (!items.length) list.append(element("li", "", t("noComponentChecks")));
+    for (const check of items) {
+      const row = element("li", "diagnostic");
+      const label = language === "en" ? check.labelEn || check.label : check.label;
+      const state = rowStatus(check.status);
+      const slow = state === "operational" && check.reason === "slow_response";
+      row.append(element("strong", "diagnostic-name", label || check.id), pill(state, slow ? t("slowPass") : statusLabel(state)));
+      const key = "reason." + check.reason;
+      let copy = t(key) === key ? t("reason.not_checked") : t(key);
+      if (check.reason === "reachable" && check.id === "playback") copy = t("watchRead");
+      if (check.reason === "reachable" && check.id === "database" && service.id === "synology") copy = t("driveRead");
+      const code = Number.isInteger(check.httpStatus)
+        ? t(state === "operational" && check.httpStatus === 401 ? "expectedHttp" : "statusHttpCode", { code: check.httpStatus }) : "";
+      const duration = Number.isInteger(check.latencyMs) ? ms(check.latencyMs) : "";
+      const time = Number.isFinite(dateMs(check.checkedAt)) && check.reason !== "not_checked" ? clockTime(check.checkedAt) : "";
+      row.append(element("span", "diagnostic-reason", [copy, code, duration, time].filter(Boolean).join(" · ")));
+      if (check.retryReason) row.append(element("span", "diagnostic-reason", t("firstTry", {
+        reason: t("reason." + check.retryReason), duration: ms(check.firstLatencyMs),
+      })));
+      list.append(row);
+    }
+  };
+  picker.addEventListener("change", draw);
+  draw();
+  panel.append(heading, body);
+  return panel;
 }
 
 function updateCountdown(countdown, now) {
@@ -267,88 +426,99 @@ function reopeningCountdown(reopenAt, label = "reopenIn") {
 
 function serviceRow(service) {
   const row = element("article", "service");
-  row.id = `service-${service.id}`;
+  row.id = "service-" + service.id;
   row.dataset.state = service.status;
-  const wasOpen = get(row.id)?.querySelector(".service-toggle")?.getAttribute("aria-expanded") === "true";
+  const selection = selections.get(service.id) || {};
+  selections.set(service.id, selection);
   const headline = element("div", "service-row");
   const address = serviceAddress(service.url);
   const label = element(address ? "a" : "span", "service-label");
-  if (address) label.href = address.href;
-  label.append(element("span", "service-name", service.name));
-  if (address && service.id === "synology") label.append(element("span", "service-host", address.hostname));
+  if (address) {
+    label.href = address.href;
+    label.setAttribute("aria-label", t("openService", { name: service.name }));
+  }
+  const mark = element("span", "service-icon");
+  mark.append(icon(service.id));
+  const text = element("span", "service-copy");
+  const name = element("strong", "service-name", service.name);
+  if (address) name.append(icon("external"));
+  text.append(name);
+  if (address) text.append(element("span", "service-host", address.hostname));
+  label.append(mark, text);
 
   const content = element("div", "service-detail");
-  content.id = `${row.id}-history`;
+  content.id = row.id + "-history";
   const toggle = element("button", "service-toggle");
   toggle.type = "button";
   toggle.setAttribute("aria-label", t("historyFor", { name: service.name }));
   toggle.setAttribute("aria-controls", content.id);
   toggle.title = t("viewHistory");
-  const showHistory = (open) => {
+  toggle.append(icon("right"));
+  const show = (open) => {
+    selection.open = open;
     toggle.setAttribute("aria-expanded", String(open));
     content.hidden = !open;
     row.classList.toggle("history-open", open);
   };
-  toggle.addEventListener("click", () => showHistory(content.hidden));
-  showHistory(wasOpen);
-  const serviceStatus = element("div", "service-status");
-  serviceStatus.append(pill(service.status));
-  if (service.status === "maintenance") serviceStatus.append(reopeningCountdown(service.reopenAt));
-  headline.append(label, serviceStatus, toggle);
-  row.append(headline);
-
-  const description = language === "en" ? service.descriptionEn : service.description;
-  if (description) content.append(element("p", "", description));
-  const meta = element("div", "service-meta");
-  const hasCheck = Number.isFinite(dateMs(service.checkedAt));
-  const checked = element("span", "", hasCheck ? `${t("lastChecked")} ` : t("noResults"));
-  if (hasCheck) checked.append(timeNode(service.checkedAt));
-  meta.append(checked);
-
-  if (Number.isFinite(service.uptime)) {
-    const uptime = element("span", "", `${t("successfulChecks")} `);
-    uptime.append(element("strong", "", percentFormat.format(service.uptime / 100)));
-    meta.append(uptime);
+  headline.addEventListener("click", (event) => {
+    if (!event.target.closest("a, .day-button")) show(content.hidden);
+  });
+  show(Boolean(selection.open));
+  const status = element("div", "service-status");
+  status.append(pill(service.status));
+  if (service.status === "maintenance") status.append(reopeningCountdown(service.reopenAt));
+  const durations = service.checks.map((check) => check.latencyMs).filter(Number.isInteger);
+  const latency = element("span", "response-ms", ms(Math.max(...durations)));
+  if (service.checks.some((check) => check.reason === "slow_response")) {
+    latency.append(element("small", "", t("slowPass")));
   }
-  content.append(diagnosticList(service.checks), meta, historyStrip(service.days) || element("p", "", t("noDailyHistory")));
-  row.append(content);
+  const percent = element("span", "uptime", Number.isFinite(service.uptime) ? percentFormat.format(service.uptime / 100) : "—");
+  percent.title = t("uptime");
+  const dayPanel = element("section", "daily");
+  const bars = historyStrip(service, dayPanel, selection, show);
+  headline.append(label, status, latency, bars, percent, toggle);
+  const meta = element("div", "service-meta");
+  meta.append(element("span", "", language === "en" ? service.descriptionEn : service.description));
+  if (Number.isFinite(dateMs(service.checkedAt))) meta.append(element("span", "", t("lastRunTime", { time: formatTime(service.checkedAt) })));
+  content.append(meta, diagnosticList(service, selection), dayPanel);
+  row.append(headline, content);
   return row;
 }
 
 function renderServices(services) {
   const list = get("service-groups");
+  const filters = get("service-filters");
   const focused = document.activeElement;
   const activeId = focused?.closest(".service")?.id;
-  const focusSelector = focused?.classList.contains("service-toggle") ? ".service-toggle" : "a.service-label";
-  if (!services.length) {
-    list.replaceChildren(empty(t("noServices")));
-    return;
+  const focusClass = focused?.classList[0];
+  const filterFocus = filters.contains(focused);
+  const groups = ["all", ...new Set(services.map((item) => item.group))];
+  if (!groups.includes(activeFilter)) activeFilter = "all";
+  filters.replaceChildren(...groups.map((key) => {
+    const label = key === "all" ? t("all") : knownGroups.has(key) ? t("group." + key) : t("otherServices");
+    const button = element("button", "filter", label);
+    button.type = "button";
+    button.setAttribute("aria-pressed", String(key === activeFilter));
+    button.addEventListener("click", () => {
+      activeFilter = key;
+      renderServices(services);
+      filters.querySelector('[aria-pressed="true"]').focus({ preventScroll: true });
+    });
+    return button;
+  }));
+  const visible = services.filter((service) => activeFilter === "all" || service.group === activeFilter);
+  list.replaceChildren(...(visible.length ? visible.map(serviceRow) : [empty(t("noServices"))]));
+  get("history-key").replaceChildren(...Object.entries(dayKeys).map(([state, key]) => {
+    const item = element("span", "", t(key));
+    item.dataset.state = state;
+    return item;
+  }));
+  if (filterFocus) filters.querySelector('[aria-pressed="true"]')?.focus({ preventScroll: true });
+  if (activeId && focusClass) {
+    const selector = focusClass === "day-button" ? '.day-button[aria-pressed="true"]'
+      : focusClass === "go-day" ? ".go-day:" + (focused.matches(":first-child") ? "first-child" : "last-child") : "." + CSS.escape(focusClass);
+    get(activeId)?.querySelector(selector)?.focus({ preventScroll: true });
   }
-
-  const groups = new Map([...groupIcons.keys()].map((key) => [key, []]));
-  for (const service of services) {
-    const key = groupIcons.has(service.group) ? service.group : "Other";
-    if (!groups.has(key)) groups.set(key, []);
-    groups.get(key).push(service);
-  }
-
-  const main = element("div", "group-stack");
-  const side = element("div", "group-stack");
-  for (const [key, group] of groups) {
-    if (!group.length) continue;
-    const wrapper = element("section", "service-group");
-    const heading = element("h3", "group-heading");
-    const icon = groupIcons.get(key) ?? "platform";
-    const name = t(key === "Other" ? "otherServices" : `group.${key}`);
-    const mark = element("span", "group-icon");
-    mark.dataset.icon = icon;
-    mark.setAttribute("aria-hidden", "true");
-    heading.append(mark, document.createTextNode(name), element("span", "group-size", plural("serviceCount", group.length)));
-    wrapper.append(heading, ...group.map(serviceRow));
-    (key === "Websites" ? main : side).append(wrapper);
-  }
-  list.replaceChildren(...[main, side].filter((column) => column.childElementCount));
-  if (activeId) get(activeId)?.querySelector(focusSelector)?.focus({ preventScroll: true });
 }
 
 function addAffected(body, ids, names) {
@@ -450,38 +620,90 @@ function maxAgeOf(data) {
   return (Number.isFinite(minutes) && minutes > 0 ? minutes : defaultStaleMinutes) * 60000;
 }
 
-function renderBoard(services) {
-  const board = get("overview-board");
-  board.hidden = !services.length;
-  if (!services.length) return;
-
-  const counts = new Map(Object.keys(overviewMarks).map((state) => [state, 0]));
-  const segments = services.map(({ name, status }) => {
-    counts.set(status, counts.get(status) + 1);
-    const segment = element("span", "board-segment");
-    segment.dataset.state = status;
-    segment.title = `${name} · ${statusLabel(status)}`;
-    return segment;
+function renderGraph(services, now) {
+  const runs = new Map();
+  for (const service of services) {
+    for (const run of listed(service.recent)) {
+      if (run.source !== "worker" || !Number.isInteger(run.latencyMs) || !fresh(run.checkedAt, 32 * 60000, now)) continue;
+      const slot = Math.floor(dateMs(run.checkedAt) / 300000);
+      if (!runs.has(slot)) runs.set(slot, { time: run.checkedAt, samples: new Map() });
+      const { samples } = runs.get(slot);
+      if (!samples.has(service.id)) samples.set(service.id, run.latencyMs);
+    }
+  }
+  const data = [...runs].sort(([a], [b]) => a - b).slice(-7).map(([slot, run]) => {
+    const { time } = run;
+    const samples = [...run.samples.values()];
+    samples.sort((a, b) => a - b);
+    const mid = samples.length / 2;
+    const median = Math.round((samples[Math.floor(mid)] + samples[Math.ceil(mid) - 1]) / 2);
+    return { slot, time, median, count: samples.length };
   });
-  get("board-segments").replaceChildren(...segments);
+  const chart = get("latency");
+  chart.hidden = data.length < 2 || !fresh(data.at(-1).time, 16 * 60000, now);
+  if (chart.hidden) return;
+  const height = 90;
+  const start = data[0].slot;
+  const span = data.at(-1).slot - start;
+  const max = Math.max(1, ...data.map(({ median }) => median));
+  const points = data.map(({ slot, median }) => [4 + (slot - start) * 392 / span, height - median * 75 / max]);
+  const plot = svg("svg", { viewBox: "0 0 400 94", preserveAspectRatio: "none", "aria-hidden": "true" });
+  const gradient = svg("linearGradient", { id: "area", x2: "0", y2: "1" });
+  gradient.append(svg("stop", { "stop-color": "currentColor", "stop-opacity": ".38" }),
+    svg("stop", { offset: "1", "stop-color": "currentColor", "stop-opacity": ".02" }));
+  plot.append(gradient);
+  let curve = "M" + points[0].join(" ");
+  for (let i = 1; i < points.length; i++) {
+    const [x, y] = points[i];
+    const [lastX, lastY] = points[i - 1];
+    const dx = (x - lastX) * .42;
+    curve += " C" + [lastX + dx, lastY, x - dx, y, x, y].join(" ");
+  }
+  plot.append(svg("path", { d: curve + " L396 92H4Z", fill: "url(#area)" }),
+    svg("path", { d: curve, fill: "none", stroke: "currentColor", "stroke-width": "2.5", "vector-effect": "non-scaling-stroke" }));
+  const axis = get("latency-axis");
+  axis.replaceChildren();
+  const show = (i) => {
+    get("latency-value").textContent = ms(data[i].median);
+    axis.querySelectorAll("button").forEach((label, j) => label.classList.toggle("selected", i === j));
+    plot.querySelectorAll("circle").forEach((dot, j) => dot.setAttribute("r", j === i ? 5 : 3));
+  };
+  points.forEach(([cx, cy], i) => {
+    const sample = data[i];
+    plot.append(svg("circle", { cx, cy, r: 3, fill: "currentColor", stroke: "#122963", "stroke-width": "1.5" }));
+    const label = element("button", "", clockTime(sample.time));
+    label.type = "button";
+    label.setAttribute("aria-label", t("chartPoint", { time: label.textContent, count: sample.count }) + " · " + ms(sample.median));
+    for (const event of ["pointerenter", "focus", "click"]) label.addEventListener(event, () => show(i));
+    const previous = i > 0 ? data[i-1].slot : start - 1;
+    for (let slot = previous + 1; slot < sample.slot; slot++) axis.append(element("span", "", "—"));
+    axis.append(label);
+  });
+  get("latency-graph").replaceChildren(plot);
+  chart.onpointerleave = () => show(points.length - 1);
+  chart.onfocusout = () => show(points.length - 1);
+  show(points.length - 1);
+}
 
-  const count = get("board-count");
-  count.replaceChildren(element("strong", "", counts.get("operational")), document.createTextNode(` / ${services.length}`));
-  const legend = [...counts].filter(([, amount]) => amount > 0).map(([state, amount]) => {
-    const item = element("li", "", t("legendCount", { count: amount, status: statusLabel(state) }));
+function renderBoard(services, now) {
+  const counts = new Map(Object.keys(overviewMarks).map((state) => [state, 0]));
+  for (const service of services) counts.set(service.status, counts.get(service.status) + 1);
+  get("board-count").textContent = services.length ? t("workingCount", { count: counts.get("operational"), total: services.length }) : "";
+  const legend = get("board-legend");
+  const others = [...counts].filter(([state, amount]) => state !== "operational" && amount > 0);
+  legend.hidden = !others.length;
+  legend.replaceChildren(...others.map(([state, count]) => {
+    const item = element("li", "", t("legendCount", { count, status: statusLabel(state) }));
     item.dataset.state = state;
     return item;
-  });
-  const statusLegend = get("board-legend");
-  statusLegend.hidden = counts.get("operational") === services.length;
-  statusLegend.replaceChildren(...legend);
+  }));
+  renderGraph(services, now);
 }
 
 function renderOverview(services, state, previous, fromMirror, now) {
   const title = t(`overview.${state}.title`);
   get("overview").dataset.state = state;
-  get("overall-mark").textContent = overviewMarks[state];
-  get("overview-state").textContent = statusLabel(state);
+  get("overall-mark").replaceChildren(icon(overviewMarks[state]));
   get("overall-title").textContent = title;
   let detail = t(`overview.${state}.detail`);
   if (previous) detail = t(previous);
@@ -504,7 +726,7 @@ function renderOverview(services, state, previous, fromMirror, now) {
   const known = services.filter((service) => service.status !== "unknown").length;
   const count = known < services.length ? t("confirmedCount", { known, total: services.length }) : "";
   get("overview-count").textContent = [count, fromMirror ? t("mirrorData") : ""].filter(Boolean).join(" · ");
-  renderBoard(services);
+  renderBoard(services, now);
 
   const announcement = `${title} ${detail}`;
   if (announcement !== lastAnnouncement) get("announcement").textContent = announcement;
@@ -534,11 +756,12 @@ function render(snapshot, previous = "") {
       if (current && currentlyAffected.has(item.id) && (status === "operational" || status === "unknown")) status = "degraded";
       const checks = listed(item.checks).map((check) => {
         if (current && fresh(check.checkedAt, maxAge, now)) return check;
-        return { ...check, status: "unknown", reason: check.reason === "not_configured" ? check.reason : "not_checked", httpStatus: undefined, latencyMs: undefined };
+        return { ...check, status: "unknown", reason: check.reason === "not_configured" ? check.reason : "not_checked", httpStatus: undefined, latencyMs: undefined, retryReason: undefined };
       });
       const reopenAt = item.status === "maintenance" ? item.reopenAt
         : active.length ? Math.max(...active.map((window) => dateMs(window.endsAt))) : null;
-      return { ...item, status, checks, reopenAt };
+      return { ...item, status, checks, reopenAt, affected: currentlyAffected.has(item.id),
+        incidents: incidents.filter((incident) => Array.isArray(incident.components) && incident.components.includes(item.id)) };
     });
   const timestamps = current
     ? [data.generatedAt, ...services.flatMap((service) => [service.checkedAt, ...service.checks.map((check) => check.checkedAt)])]

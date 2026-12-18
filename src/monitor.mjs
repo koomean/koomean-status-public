@@ -3,6 +3,7 @@ import { validReopenAt } from './check-details.mjs';
 
 const timeoutMs = 7_000;
 const slowAfterMs = 2_500;
+const maxRetriesPerRun = 3;
 const redirectStatuses = [301, 302, 303, 307, 308];
 
 async function readBody(response, { limit, stopWhen }) {
@@ -63,6 +64,9 @@ async function inspectResponse(response, check) {
     const body = await readBody(response, { limit: 1_024 });
     try {
       const checkResults = check.readChecks(JSON.parse(body), response.status);
+      if (checkResults?.transport === 'timeout' || checkResults?.transport === 'network_error') {
+        return { status: 'unknown', detail: checkResults.transport };
+      }
       if (checkResults) return { checkResults };
     } catch {
       // An invalid readiness response cannot confirm an individual dependency.
@@ -112,6 +116,11 @@ async function inspectResponse(response, check) {
   return { status: 'outage', detail: 'unexpected_response' };
 }
 
+function successfulObservation(observation) {
+  const detail = observation.latencyMs >= slowAfterMs ? 'slow_response' : 'reachable';
+  return { ...observation, status: 'operational', detail };
+}
+
 async function probe(check, fetcher, external) {
   if (!check.url) return { status: 'unknown', detail: 'not_configured', latencyMs: null };
   const started = Date.now();
@@ -140,7 +149,7 @@ async function probe(check, fetcher, external) {
           ...(check.bearerToken && { Authorization: `Bearer ${check.bearerToken}` }) },
         signal: controller.signal,
       });
-      if (!check.omitHttpStatus) httpStatus = response.status;
+      httpStatus = response.status;
       return await inspectResponse(response, check);
     } catch {
       return { status: 'outage', detail: controller.signal.aborted ? 'timeout' : 'network_error' };
@@ -153,9 +162,7 @@ async function probe(check, fetcher, external) {
   clearTimeout(timer);
   const latencyMs = Math.max(0, Date.now() - started);
   const observation = { latencyMs, ...(httpStatus && { httpStatus }) };
-  if (result) return { ...result, ...observation };
-  if (latencyMs >= slowAfterMs) return { ...observation, status: 'degraded', detail: 'slow_response' };
-  return { ...observation, status: 'operational', detail: 'reachable' };
+  return result ? { ...result, ...observation } : successfulObservation(observation);
 }
 
 function readObservation(check, observations) {
@@ -165,9 +172,7 @@ function readObservation(check, observations) {
   if (!checkResults) return { ...observation, status: 'unknown' };
   if (checkResults[check.id] === null) return { ...observation, status: 'unknown', detail: 'access_blocked' };
   if (!checkResults[check.id]) return { ...observation, status: 'outage', detail: 'dependency_unavailable' };
-  return observation.latencyMs >= slowAfterMs
-    ? { ...observation, status: 'degraded', detail: 'slow_response' }
-    : { ...observation, status: 'operational', detail: 'reachable' };
+  return successfulObservation(observation);
 }
 
 function summarize(results, checks) {
@@ -192,10 +197,20 @@ export async function runChecks({ fetcher = fetch, env = {}, external = false } 
   const queue = [...new Set(plans.flatMap((plan) => plan.checks.map((check) => check.source ?? check)))];
   const observations = new Map();
   let next = 0;
+  let retriesLeft = maxRetriesPerRun;
   await Promise.all(Array.from({ length: Math.min(5, queue.length) }, async () => {
     while (next < queue.length) {
       const check = queue[next++];
-      observations.set(check, await probe(check, fetcher, external));
+      const first = await probe(check, fetcher, external);
+      // Retry the shared request once, before splitting it into service results.
+      const transportFailure = first.detail === 'timeout' || first.detail === 'network_error';
+      if (transportFailure && (first.httpStatus ?? 0) < 400 && retriesLeft > 0) {
+        retriesLeft--;
+        const retry = await probe(check, fetcher, external);
+        observations.set(check, { ...retry, retryReason: first.detail, firstLatencyMs: first.latencyMs });
+      } else {
+        observations.set(check, first);
+      }
     }
   }));
   const checkedAt = new Date().toISOString();
@@ -218,10 +233,12 @@ export async function runChecks({ fetcher = fetch, env = {}, external = false } 
       checkedAt,
       latencyMs: latencies.length ? Math.max(...latencies) : null,
       detail,
-      checks: results.flatMap(({ status, detail, httpStatus, reopenAt, latencyMs }, index) => {
-        if (external && checks[index].primaryOnly && detail === 'not_configured') return [];
-        return [{ id: checks[index].id, status, reason: detail, ...(httpStatus && { httpStatus }),
-          ...(Number.isInteger(latencyMs) && { latencyMs }), ...(reopenAt && { reopenAt }) }];
+      checks: results.flatMap(({ status, detail, httpStatus, reopenAt, latencyMs, retryReason, firstLatencyMs }, index) => {
+        const check = checks[index];
+        if (external && check.primaryOnly && detail === 'not_configured') return [];
+        return [{ id: check.id, status, reason: detail, ...(httpStatus && !(check.source ?? check).omitHttpStatus && { httpStatus }),
+          ...(Number.isInteger(latencyMs) && { latencyMs }), ...(reopenAt && { reopenAt }),
+          ...(retryReason && { retryReason, firstLatencyMs }) }];
       }),
     };
   });
